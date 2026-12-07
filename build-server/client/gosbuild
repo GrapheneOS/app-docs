@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""gosbuild: order a GrapheneOS build on the build server and download it.
+
+Needs Python 3.8+ and the OpenSSH client (`ssh`), nothing else.
+Run `gosbuild --help` for the commands.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+
+__version__ = "1.0.0"
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_CANCELLED, EXIT_CONNECTION = 0, 1, 2, 3, 4
+RECONNECT_GIVE_UP = 15 * 60  # seconds without a working connection
+
+
+class Fail(Exception):
+    def __init__(self, message, hint="", code=EXIT_FAILED):
+        Exception.__init__(self, message)
+        self.message, self.hint, self.code = message, hint, code
+
+
+class ConnectionLost(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- settings
+
+def config_path():
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "gosbuild", "config.json")
+
+
+def load_config():
+    try:
+        with open(config_path(), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    if os.environ.get("GOSBUILD_SERVER"):
+        cfg["server"] = os.environ["GOSBUILD_SERVER"]
+    return cfg
+
+
+def save_config(cfg):
+    path = config_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=1)
+
+
+# ---------------------------------------------------------------- terminal
+
+class UI:
+    """Plain ASCII output with one self-overwriting status line."""
+
+    def __init__(self):
+        self.tty = sys.stdout.isatty()
+        self.status_shown = False
+        self.last_plain = None
+
+    def width(self):
+        return max(40, shutil.get_terminal_size((100, 24)).columns - 1)
+
+    def clear(self):
+        if self.status_shown:
+            sys.stdout.write("\r" + " " * self.width() + "\r")
+            self.status_shown = False
+
+    def line(self, text=""):
+        self.clear()
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+
+    def status(self, text, plain_key=None):
+        """A transient line. Without a terminal, printed only when plain_key changes."""
+        if self.tty:
+            text = text[:self.width()]
+            sys.stdout.write("\r" + text.ljust(self.width()) + "\r")
+            sys.stdout.flush()
+            self.status_shown = True
+        elif plain_key != self.last_plain:
+            self.last_plain = plain_key
+            self.line(text)
+
+
+ui = UI()
+
+
+def clock(ts=None):
+    return time.strftime("%H:%M:%S", time.localtime(ts))
+
+
+def duration(seconds):
+    seconds = int(max(0, seconds))
+    h, m, s = seconds // 3600, seconds % 3600 // 60, seconds % 60
+    return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+
+def size_text(n):
+    return "%.2f GiB" % (n / 1024.0 ** 3) if n >= 1024 ** 3 else "%.1f MiB" % (n / 1024.0 ** 2)
+
+
+def describe(job):
+    text = "%s %s" % (job.get("target"), job.get("variant"))
+    if job.get("base"):
+        text += " @ " + str(job["base"])
+    return text
+
+
+# ---------------------------------------------------------------- transport
+
+class Call:
+    """One request to the server over ssh."""
+
+    def __init__(self, cfg, request):
+        self.hello = None
+        payload = base64.b64encode(json.dumps(request).encode()).decode()
+        remote = "gosbuild1 " + payload
+        override = os.environ.get("GOSBUILD_SSH")
+        if override:
+            argv = shlex.split(override) + [remote]
+        else:
+            if not cfg.get("server"):
+                raise Fail("the build server is not configured yet",
+                           "Run: gosbuild setup build@SERVER", EXIT_USAGE)
+            if not shutil.which("ssh"):
+                raise Fail("the `ssh` program was not found",
+                           "Install the OpenSSH client (on Windows: Settings > Apps > "
+                           "Optional features > OpenSSH Client).", EXIT_USAGE)
+            argv = ["ssh", "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                    "-o", "ConnectTimeout=20"]
+            if cfg.get("port"):
+                argv += ["-p", str(cfg["port"])]
+            if cfg.get("identity"):
+                argv += ["-i", cfg["identity"], "-o", "IdentitiesOnly=yes"]
+            argv += [cfg["server"], remote]
+        self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        self.out = self.proc.stdout
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        try:
+            self.out.close()
+        except OSError:
+            pass
+        if self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=10)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            self.proc.kill()
+
+    def event(self):
+        """The next JSON event, or None at the end of the stream."""
+        line = self.out.readline()
+        if not line:
+            return None
+        if not line.endswith(b"\n"):
+            raise ConnectionLost()
+        try:
+            ev = json.loads(line.decode("utf-8"))
+            if not isinstance(ev, dict) or "ev" not in ev:
+                raise ValueError
+        except ValueError:
+            raise Fail("unexpected reply from the server: %r" % line[:200].decode("utf-8", "replace"),
+                       "Is this SSH key registered for gosbuild? Ask the administrator.",
+                       EXIT_CONNECTION)
+        if ev["ev"] == "hello":
+            self.hello = ev
+            note_versions(ev)
+            return self.event()
+        if ev["ev"] == "error":
+            raise Fail(ev.get("message", "error"), ev.get("hint", ""))
+        return ev
+
+    def expect(self, name):
+        ev = self.event()
+        if ev is None:
+            raise ConnectionLost()
+        if ev["ev"] != name:
+            raise Fail("unexpected reply from the server (%s)" % ev["ev"], "Run: gosbuild update")
+        return ev
+
+    def read(self, n):
+        return self.out.read(n)
+
+
+_version_noted = False
+
+
+def _vtuple(text):
+    try:
+        return tuple(int(p) for p in str(text).split("."))
+    except ValueError:
+        return ()
+
+
+def note_versions(hello):
+    global _version_noted
+    latest = hello.get("client_version")
+    if latest and not _version_noted and _vtuple(latest) > _vtuple(__version__):
+        _version_noted = True
+        ui.line("Note: a newer gosbuild client (%s) is available. Run: gosbuild update" % latest)
+
+
+def simple(cfg, request, expect):
+    """A request with a single reply."""
+    try:
+        with Call(cfg, request) as call:
+            return call.expect(expect)
+    except ConnectionLost:
+        raise Fail("could not talk to the build server",
+                   "Check your network, and that `gosbuild setup` was given the right address "
+                   "and your SSH key is registered.", EXIT_CONNECTION)
+
+
+# ---------------------------------------------------------------- following a job
+
+class Follower:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.since = 0
+        self.job_id = None
+        self.phase_started = None
+        self.end = None
+
+    def render(self, ev):
+        kind = ev["ev"]
+        if "i" in ev:
+            self.since = ev["i"] + 1
+        if kind == "queued":
+            pass
+        elif kind == "queue":
+            ahead = ev.get("ahead") or []
+            parts = []
+            for job in ahead:
+                text = "#%s %s (%s)" % (job["id"], describe(job), job["user"])
+                if job["state"] == "running":
+                    pct = (job.get("progress") or {}).get("pct")
+                    text += " - " + (job.get("phase_title") or "starting")
+                    if pct is not None:
+                        text += " %d%%" % pct
+                parts.append(text)
+            if ev.get("paused"):
+                head = "The queue is paused by the administrator (%s)." % ev["paused"]
+            elif ahead:
+                head = "Waiting in the queue, %d job(s) ahead:" % len(ahead)
+            else:
+                head = "Waiting for the build server to pick up the job..."
+            ui.line("[%s] %s" % (clock(), head))
+            for part in parts:
+                ui.line("           " + part)
+        elif kind == "phase":
+            self.phase_started = ev.get("t") or time.time()
+            ui.line("[%s] ==> %s" % (clock(ev.get("t")), ev.get("title")))
+        elif kind == "msg":
+            ui.line("           %s%s" % ("! " if ev.get("level") == "warn" else "", ev.get("text")))
+        elif kind == "progress":
+            pct = ev.get("pct") or 0
+            counts = " %s/%s" % (ev["done"], ev["total"]) if ev.get("total") else ""
+            elapsed = duration((ev.get("t") or time.time()) - (self.phase_started or time.time()))
+            ui.status("           %3d%%%s [%s] %s" % (pct, counts, elapsed, ev.get("text") or ""),
+                      plain_key=pct // 5)
+        elif kind == "end":
+            self.end = ev
+        # "ping" and unknown events are ignored (newer servers may add some)
+
+    def run(self, first_call=None):
+        """Follow until the job ends, reconnecting when the connection drops."""
+        call = first_call
+        lost_since = None
+        delay = 2
+        while self.end is None:
+            try:
+                if call is None:
+                    call = Call(self.cfg, {"cmd": "follow", "id": self.job_id, "since": self.since})
+                    call.expect("job")
+                    if lost_since is not None:
+                        ui.line("[%s] Reconnected." % clock())
+                while self.end is None:
+                    ev = call.event()
+                    if ev is None:
+                        raise ConnectionLost()
+                    lost_since, delay = None, 2
+                    self.render(ev)
+            except ConnectionLost:
+                if call is not None:
+                    call.close()
+                call = None
+                now = time.time()
+                if lost_since is None:
+                    lost_since = now
+                    ui.line("[%s] Connection to the server lost; the build continues there. "
+                            "Reconnecting..." % clock())
+                elif now - lost_since > RECONNECT_GIVE_UP:
+                    raise Fail("could not reconnect to the build server",
+                               "The job keeps running. Later: gosbuild attach %s" % self.job_id,
+                               EXIT_CONNECTION)
+                time.sleep(delay)
+                delay = min(30, delay * 2)
+            except BaseException:
+                if call is not None:
+                    call.close()
+                raise
+        if call is not None:
+            call.close()
+        ui.clear()
+        return self.end
+
+
+def report_end(job_id, end, started=None):
+    state = end.get("state")
+    if state == "done":
+        artifact = end.get("artifact") or {}
+        ui.line("[%s] BUILD SUCCESSFUL: job %s, %s (%s)"
+                % (clock(), job_id, artifact.get("name"), size_text(artifact.get("size") or 0)))
+        return EXIT_OK
+    if state == "cancelled":
+        ui.line("[%s] Job %s was cancelled." % (clock(), job_id))
+        return EXIT_CANCELLED
+    error = end.get("error") or {}
+    ui.line()
+    ui.line("=" * 72)
+    ui.line("BUILD FAILED (job %s)%s" % (
+        job_id, " while: " + error["phase_title"] if error.get("phase_title") else ""))
+    ui.line("  " + (error.get("summary") or "unknown error"))
+    if error.get("detail"):
+        ui.line("-" * 72)
+        ui.line(error["detail"].rstrip())
+    ui.line("-" * 72)
+    if error.get("hint"):
+        ui.line("Hint: " + error["hint"])
+    ui.line("Full log: gosbuild log %s" % job_id)
+    ui.line("=" * 72)
+    return EXIT_FAILED
+
+
+def detached(job_id):
+    ui.line()
+    ui.line("Stopped watching. Job %s continues on the server." % job_id)
+    ui.line("  watch again: gosbuild attach %s     cancel: gosbuild cancel %s" % (job_id, job_id))
+    return 130
+
+
+# ---------------------------------------------------------------- download
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def receive(call, header, dest, label):
+    """Append the bytes that follow a `file` header to dest."""
+    total, offset = header["size"], header.get("offset", 0)
+    got, started, last = offset, time.time(), 0.0
+    with open(dest, "ab" if offset else "wb") as f:
+        while got < total:
+            chunk = call.read(min(1 << 18, total - got))
+            if not chunk:
+                raise ConnectionLost()
+            f.write(chunk)
+            got += len(chunk)
+            now = time.time()
+            if now - last >= 0.5 or got == total:
+                last = now
+                speed = (got - offset) / max(0.001, now - started)
+                eta = duration((total - got) / speed) if speed > 0 else "?"
+                pct = got * 100 // total if total else 100
+                ui.status("  %s: %3d%%  %s of %s  %.1f MiB/s  ETA %s" % (
+                    label, pct, size_text(got), size_text(total), speed / 1024.0 ** 2, eta),
+                    plain_key=pct // 10)
+    ui.clear()
+
+
+def download(cfg, job_id, directory):
+    job = simple(cfg, {"cmd": "status", "id": job_id}, "job")["job"]
+    artifact = job.get("artifact")
+    if job.get("state") != "done" or not artifact:
+        raise Fail("job %s has nothing to download (state: %s)" % (job["id"], job.get("state")))
+    if artifact.get("expired"):
+        raise Fail("the build of job %s was already deleted from the server to free up space"
+                   % job["id"], "Build it again.")
+    os.makedirs(directory, exist_ok=True)
+    dest = os.path.join(directory, artifact["name"])
+    part = dest + ".part"
+    if os.path.exists(dest) and os.path.getsize(dest) == artifact["size"] \
+            and sha256_of(dest) == artifact["sha256"]:
+        ui.line("Already downloaded: %s" % dest)
+        return dest
+    ui.line("Downloading %s (%s) to %s" % (artifact["name"], size_text(artifact["size"]),
+                                            os.path.abspath(directory)))
+    lost_since = None
+    while True:
+        offset = os.path.getsize(part) if os.path.exists(part) else 0
+        if offset > artifact["size"]:
+            os.remove(part)
+            offset = 0
+        try:
+            if offset < artifact["size"]:
+                with Call(cfg, {"cmd": "fetch", "id": job["id"], "offset": offset}) as call:
+                    header = call.expect("file")
+                    lost_since = None
+                    receive(call, header, part, "download")
+            break
+        except ConnectionLost:
+            ui.clear()
+            now = time.time()
+            if lost_since is None:
+                lost_since = now
+            elif now - lost_since > RECONNECT_GIVE_UP:
+                raise Fail("the download keeps failing",
+                           "Resume it later with: gosbuild download %s" % job["id"],
+                           EXIT_CONNECTION)
+            ui.line("  Connection lost, resuming the download...")
+            time.sleep(3)
+    ui.status("  verifying the checksum...")
+    actual = sha256_of(part)
+    ui.clear()
+    if actual != artifact["sha256"]:
+        os.remove(part)
+        raise Fail("the downloaded file is corrupted (checksum mismatch)",
+                   "Run: gosbuild download %s" % job["id"])
+    os.replace(part, dest)
+    ui.line("Saved: %s" % dest)
+    if artifact.get("kind") == "fastboot-images":
+        ui.line("To flash it: put the phone in bootloader mode, connect it, then run")
+        ui.line("  gosbuild flash %s" % shlex.quote(dest))
+    else:
+        ui.line("This is an emulator system image (sdk-repo zip): unpack it into "
+                "<Android SDK>/system-images/ and create an AVD from it.")
+    return dest
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_setup(cfg, args):
+    cfg = {"server": args.server}
+    if args.port:
+        cfg["port"] = args.port
+    if args.identity:
+        cfg["identity"] = os.path.abspath(os.path.expanduser(args.identity))
+    save_config(cfg)
+    ui.line("Saved to %s. Checking the connection..." % config_path())
+    try:
+        with Call(cfg, {"cmd": "status"}) as call:
+            call.expect("status")
+            hello = call.hello or {}
+    except ConnectionLost:
+        raise Fail("could not log in to %s" % args.server,
+                   "Your SSH public key must be registered by the server administrator. "
+                   "If you have no key yet: ssh-keygen -t ed25519, then send them the "
+                   ".pub file (never the private key).", EXIT_CONNECTION)
+    ui.line("Connected as %s%s. Try: gosbuild targets" % (
+        hello.get("user"), " (administrator)" if hello.get("admin") else ""))
+    return EXIT_OK
+
+
+def cmd_build(cfg, args):
+    variant = args.variant
+    changes = []
+    for item in args.items:
+        if "/" not in item and ":" not in item and "=" not in item:
+            if variant and variant != item:
+                raise Fail("two build variants given: %s and %s" % (variant, item), "", EXIT_USAGE)
+            variant = item
+        else:
+            changes.append(item)
+    request = {"cmd": "submit", "target": args.target, "variant": variant, "changes": changes,
+               "base": args.base, "clean": args.clean, "as_is": args.as_is,
+               "follow": not args.detach}
+    follower = Follower(cfg)
+    call = Call(cfg, request)
+    try:
+        try:
+            submitted = call.expect("submitted")
+        except ConnectionLost:
+            raise Fail("could not talk to the build server",
+                       "Check with `gosbuild status` whether the job was created before "
+                       "trying again.", EXIT_CONNECTION)
+        job = submitted["job"]
+        follower.job_id = job["id"]
+        ui.line("Job %s created: %s%s" % (job["id"], describe(job),
+                                           "" if job["changes"] else " (no extra changes)"))
+        for change in job["changes"]:
+            ui.line("  + " + change)
+        for warning in submitted.get("warnings") or []:
+            ui.line("  ! " + warning)
+        if args.detach:
+            call.close()
+            ui.line("Not waiting for it (--detach). Watch: gosbuild attach %s" % job["id"])
+            return EXIT_OK
+        ui.line("(Ctrl+C stops watching; it does not cancel the build)")
+        end = follower.run(call)
+    except KeyboardInterrupt:
+        call.close()
+        if follower.job_id is None:
+            raise
+        return detached(follower.job_id)
+    code = report_end(follower.job_id, end)
+    if code == EXIT_OK and not args.no_download:
+        download(cfg, follower.job_id, args.output)
+    return code
+
+
+def cmd_attach(cfg, args):
+    follower = Follower(cfg)
+    try:
+        call = Call(cfg, {"cmd": "follow", "id": args.id, "since": 0})
+        try:
+            job = call.expect("job")["job"]
+        except ConnectionLost:
+            call.close()
+            raise Fail("could not talk to the build server", "", EXIT_CONNECTION)
+        follower.job_id = job["id"]
+        ui.line("Job %s by %s: %s" % (job["id"], job["user"], describe(job)))
+        for change in job["changes"]:
+            ui.line("  + " + change)
+        end = follower.run(call)
+    except KeyboardInterrupt:
+        if follower.job_id is None:
+            raise
+        return detached(follower.job_id)
+    code = report_end(follower.job_id, end)
+    if code == EXIT_OK and args.download:
+        download(cfg, follower.job_id, args.output)
+    return code
+
+
+def job_line(job):
+    text = "#%-4s %-9s %-10s %s" % (job["id"], job["state"], job["user"], describe(job))
+    if job["state"] == "running":
+        pct = (job.get("progress") or {}).get("pct")
+        text += " - " + (job.get("phase_title") or "starting")
+        if pct is not None:
+            text += " %d%%" % pct
+        if job.get("started"):
+            text += " (running for %s)" % duration(time.time() - job["started"])
+    elif job.get("finished"):
+        text += " (%s ago)" % duration(time.time() - job["finished"])
+    if job.get("error"):
+        text += " - " + (job["error"].get("summary") or "")
+    if job["state"] == "done" and (job.get("artifact") or {}).get("expired"):
+        text += " [build deleted]"
+    return text
+
+
+def cmd_status(cfg, args):
+    if args.id is not None:
+        job = simple(cfg, {"cmd": "status", "id": args.id}, "job")["job"]
+        ui.line(job_line(job))
+        for change in job["changes"]:
+            ui.line("  + " + change)
+        for a in job.get("applied") or []:
+            ui.line("    %s: %s %s" % (a.get("project"), a.get("mode"), (a.get("sha") or "")[:12]))
+        artifact = job.get("artifact")
+        if artifact:
+            ui.line("  build: %s (%s)%s" % (artifact["name"], size_text(artifact["size"]),
+                                            " - deleted" if artifact.get("expired") else ""))
+        error = job.get("error")
+        if error:
+            ui.line("  failed while: %s" % (error.get("phase_title") or "?"))
+            if error.get("detail"):
+                ui.line(error["detail"].rstrip())
+            if error.get("hint"):
+                ui.line("  Hint: " + error["hint"])
+        return EXIT_OK
+    st = simple(cfg, {"cmd": "status"}, "status")
+    if st.get("paused"):
+        ui.line("The queue is PAUSED by the administrator: %s" % st["paused"])
+    if st["active"]:
+        ui.line("Running and queued:")
+        for job in st["active"]:
+            ui.line("  " + job_line(job))
+    else:
+        ui.line("Nothing is running or queued.")
+    if st.get("recent"):
+        ui.line("Recently finished:")
+        for job in reversed(st["recent"]):
+            ui.line("  " + job_line(job))
+    ui.line("Free disk space on the server: %s GiB" % st.get("free_gb"))
+    return EXIT_OK
+
+
+def cmd_cancel(cfg, args):
+    ev = simple(cfg, {"cmd": "cancel", "id": args.id}, "cancelled")
+    if ev.get("was") == "running":
+        ui.line("Job %s is being stopped (the server restores the source tree first)." % ev["id"])
+    else:
+        ui.line("Job %s removed from the queue." % ev["id"])
+    return EXIT_OK
+
+
+def cmd_log(cfg, args):
+    try:
+        with Call(cfg, {"cmd": "log", "id": args.id, "tail": args.tail}) as call:
+            left = call.expect("log")["size"]
+            out = getattr(sys.stdout, "buffer", None)
+            while left > 0:
+                chunk = call.read(min(1 << 16, left))
+                if not chunk:
+                    raise ConnectionLost()
+                left -= len(chunk)
+                if out:
+                    out.write(chunk)
+                else:
+                    sys.stdout.write(chunk.decode("utf-8", "replace"))
+            sys.stdout.flush()
+    except ConnectionLost:
+        raise Fail("the connection was lost while reading the log", "", EXIT_CONNECTION)
+    return EXIT_OK
+
+
+def cmd_download(cfg, args):
+    download(cfg, args.id, args.output)
+    return EXIT_OK
+
+
+def cmd_targets(cfg, args):
+    ev = simple(cfg, {"cmd": "targets"}, "targets")
+    ui.line("Build variants: %s (default: %s)" % (", ".join(ev["variants"]), ev["default_variant"]))
+    ui.line("Targets (a first build of a target takes much longer than later ones):")
+    for t in ev["targets"]:
+        note = ""
+        if t["kind"] == "emulator":
+            note = "  emulator image (%s)" % t["product"]
+        if t.get("warm"):
+            note += "  [built before: %s]" % ", ".join(t["warm"])
+        ui.line("  %-12s%s" % (t["name"], note))
+    return EXIT_OK
+
+
+def cmd_update(cfg, args):
+    target = os.path.realpath(__file__)
+    tmp = target + ".new"
+    try:
+        with Call(cfg, {"cmd": "client"}) as call:
+            header = call.expect("file")
+            receive(call, dict(header, offset=0), tmp, "update")
+    except ConnectionLost:
+        raise Fail("the connection was lost during the update", "", EXIT_CONNECTION)
+    if sha256_of(tmp) != header["sha256"]:
+        os.remove(tmp)
+        raise Fail("the downloaded client is corrupted; try again")
+    if sha256_of(target) == header["sha256"]:
+        os.remove(tmp)
+        ui.line("Already up to date (%s)." % __version__)
+        return EXIT_OK
+    try:
+        shutil.copymode(target, tmp)
+    except OSError:
+        pass
+    os.replace(tmp, target)
+    ui.line("Updated %s." % target)
+    return EXIT_OK
+
+
+def cmd_flash(cfg, args):
+    source = args.build
+    if source is None:
+        raise Fail("say what to flash: a downloaded .zip or a job number", "", EXIT_USAGE)
+    if str(source).isdigit():
+        source = download(cfg, int(source), args.output)
+    if not os.path.exists(source):
+        raise Fail("no such file: %s" % source, "", EXIT_USAGE)
+    fastboot = shutil.which("fastboot")
+    if not fastboot:
+        raise Fail("the `fastboot` program was not found",
+                   "Install Android SDK Platform-Tools and add them to PATH.", EXIT_USAGE)
+    if os.path.isdir(source):
+        directory = source
+    else:
+        directory = source[:-4] if source.lower().endswith(".zip") else source + ".unpacked"
+        ui.line("Unpacking %s ..." % source)
+        with zipfile.ZipFile(source) as z:
+            if "android-info.txt" not in z.namelist():
+                raise Fail("%s is not a device build (no android-info.txt)" % source,
+                           "Emulator images are not flashed; see the README.")
+            z.extractall(directory)
+    devices = subprocess.run([fastboot, "devices"], stdout=subprocess.PIPE).stdout.decode()
+    if not devices.strip():
+        raise Fail("no device in bootloader (fastboot) mode is connected",
+                   "Power the phone off, hold Volume Down and press Power, connect the cable. "
+                   "The bootloader must be unlocked.")
+    ui.line("Device: " + devices.strip().replace("\n", ", "))
+    ui.line("Flashing the OS images from %s (firmware is left as it is)%s" % (
+        directory, "; ALL DATA WILL BE WIPED" if args.wipe else ""))
+    env = dict(os.environ, ANDROID_PRODUCT_OUT=os.path.abspath(directory))
+    code = subprocess.call([fastboot] + (["-w"] if args.wipe else []) + ["flashall"], env=env)
+    if code != 0:
+        raise Fail("fastboot failed (exit code %d)" % code,
+                   "If it complains about a version or a missing partition, update "
+                   "Platform-Tools. Switching between user and userdebug, or going back to an "
+                   "older build, usually needs --wipe.")
+    ui.line("Done. The phone is rebooting.")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- entry point
+
+EXAMPLES = """examples:
+  gosbuild setup build@build.example.org
+  gosbuild targets
+  gosbuild build tokay https://github.com/GrapheneOS/platform_packages_apps_Contacts/pull/134
+  gosbuild build tokay user PR_URL_1 PR_URL_2          several related changes
+  gosbuild build emulator --base 2026120400            a release tag, no extra changes
+  gosbuild status                                      who is building what
+  gosbuild attach                                      watch your latest job again
+
+A change is a link to a GitHub/GitLab pull request, a commit, a branch, or a
+pull request at a particular commit (.../pull/131/commits/<hash>). Pull requests
+and branches are merged into the current sources, commits are cherry-picked.
+"""
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="gosbuild", description=__doc__.split("\n")[0],
+                                epilog=EXAMPLES,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version="gosbuild " + __version__)
+    sub = p.add_subparsers(dest="command", metavar="COMMAND")
+
+    sp = sub.add_parser("setup", help="set the build server address (once)")
+    sp.add_argument("server", help="for example build@build.example.org")
+    sp.add_argument("--port", type=int)
+    sp.add_argument("--identity", help="SSH private key file to use, if not the default one")
+
+    sp = sub.add_parser("build", help="order a build, watch it, download the result")
+    sp.add_argument("target", help="device codename (see `gosbuild targets`) or `emulator`")
+    sp.add_argument("items", nargs="*", metavar="VARIANT|CHANGE",
+                    help="user or userdebug, and links to the changes to include")
+    sp.add_argument("-v", "--variant")
+    sp.add_argument("--base", metavar="TAG", help="build from this release tag instead of "
+                    "the latest sources")
+    sp.add_argument("--clean", action="store_true", help="delete the previous build output of "
+                    "this target first (slow, rarely needed)")
+    sp.add_argument("--as-is", action="store_true", help="check the changes out exactly as "
+                    "they are instead of merging them into the latest sources")
+    sp.add_argument("--detach", action="store_true", help="queue the build and return")
+    sp.add_argument("--no-download", action="store_true")
+    sp.add_argument("-o", "--output", default=".", metavar="DIR", help="where to save the "
+                    "build (default: the current directory)")
+
+    sp = sub.add_parser("status", help="show the queue, or one job")
+    sp.add_argument("id", nargs="?", type=int)
+
+    sp = sub.add_parser("attach", help="watch a job (default: your latest one)")
+    sp.add_argument("id", nargs="?", type=int)
+    sp.add_argument("--download", action="store_true", help="download the build when it is done")
+    sp.add_argument("-o", "--output", default=".", metavar="DIR")
+
+    sp = sub.add_parser("cancel", help="cancel a job (default: your active one)")
+    sp.add_argument("id", nargs="?", type=int)
+
+    sp = sub.add_parser("log", help="print the full server log of a job")
+    sp.add_argument("id", nargs="?", type=int)
+    sp.add_argument("--tail", type=int, metavar="N", help="only the last N lines")
+
+    sp = sub.add_parser("download", help="download the build of a finished job")
+    sp.add_argument("id", nargs="?", type=int)
+    sp.add_argument("-o", "--output", default=".", metavar="DIR")
+
+    sp = sub.add_parser("flash", help="flash a downloaded build with fastboot")
+    sp.add_argument("build", nargs="?", help="the downloaded .zip, or a job number")
+    sp.add_argument("--wipe", action="store_true", help="also erase all data on the phone")
+    sp.add_argument("-o", "--output", default=".", metavar="DIR")
+
+    sub.add_parser("targets", help="list what can be built")
+    sub.add_parser("update", help="update this program from the server")
+
+    args = p.parse_args(argv)
+    if not args.command:
+        p.print_help()
+        return EXIT_USAGE
+    cfg = load_config()
+    try:
+        return globals()["cmd_" + args.command](cfg, args)
+    except Fail as e:
+        ui.clear()
+        sys.stderr.write("gosbuild: error: %s\n" % e.message)
+        if e.hint:
+            sys.stderr.write("  %s\n" % e.hint)
+        return e.code
+    except KeyboardInterrupt:
+        ui.clear()
+        sys.stderr.write("Interrupted.\n")
+        return 130
+    except BrokenPipeError:
+        return EXIT_OK
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:  # output piped into `head` and the like
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 1
+    sys.exit(code)

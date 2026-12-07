@@ -1,0 +1,25 @@
+[Unit]
+Description=gosbuild worker (GrapheneOS builds for testers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=build
+Group=build
+ExecStart=/opt/gosbuild/bin/gosbuild-worker
+Environment=PYTHONUNBUFFERED=1
+Environment=GOSBUILD_USE_CGROUP=1
+# The worker moves build processes into a child cgroup so it can kill leftovers.
+Delegate=yes
+# On stop only the worker is signalled: it interrupts the job and restores the
+# source tree before exiting. Whatever is left after that is killed.
+KillMode=mixed
+TimeoutStopSec=600
+Restart=always
+RestartSec=5
+OOMPolicy=continue
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
