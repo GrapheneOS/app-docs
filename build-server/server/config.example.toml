@@ -1,0 +1,32 @@
+# gosbuild server configuration: /etc/gosbuild/config.toml
+# Every setting is optional; the values below are the defaults unless noted.
+
+tree = "/build/aosp"                  # the GrapheneOS checkout (owned by the build user)
+state_dir = "/build/gosbuild"         # queue, job logs
+out_base = "/build/out"               # one build output directory per target and variant
+artifacts_dir = "/var/lib/gosbuild/artifacts"
+
+manifest_branch = "17"
+sync_jobs = 8
+
+default_variant = "userdebug"
+# Give every build its own build number (YYYYMMDDNN). Costs a little incremental
+# build time; set to false to use the build system's default.
+stamp_build_number = true
+
+# Not defaults: what the build needs on this server.
+path_prepend = ["/home/build/node24/bin"]   # Node.js >= 24 for adevtool
+
+[env]
+USE_CCACHE = "1"
+CCACHE_EXEC = "/usr/bin/ccache"
+CCACHE_DIR = "/home/build/.ccache"
+TMPDIR = "/build/tmp"
+
+# Disk guard, in GiB free on the filesystem of out_base. When there is less
+# than the minimum, the least recently used build output is deleted.
+# min_free_new_gb = 200          # before the first build of a target
+# min_free_incremental_gb = 40   # before a rebuild in an existing output
+# critical_free_gb = 20          # during a build: delete other outputs
+# abort_free_gb = 5              # during a build, nothing left to delete: abort
+# artifacts_keep = 12            # downloadable builds kept
