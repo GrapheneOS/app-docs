@@ -187,13 +187,13 @@ def apply_change(ctx: Context, tree: Path, project: Project, change: Change,
     url = ctx.cfg.rewrite_url(change.clone_url)
     before = head(wd)
     shallow = is_shallow(wd)
-    base_ref = project.revision
+    base_url, base_ref = project.url, project.revision
     switched = ""
     if fresh and not as_is:
         other = _other_base(ctx, project, change)
         if other:
-            base_ref = f"refs/heads/{other}"
-            tip = _fetch(ctx, wd, project.url, base_ref, DEPTHS[0] if shallow else None,
+            base_url, base_ref = url, f"refs/heads/{other}"
+            tip = _fetch(ctx, wd, base_url, base_ref, DEPTHS[0] if shallow else None,
                          f"branch {other}")
             checkout_detached(wd, tip)
             before = tip
@@ -231,7 +231,7 @@ def apply_change(ctx: Context, tree: Path, project: Project, change: Change,
             cmd = ["git", "-C", wd, "fetch", "--no-tags"]
             if depth:
                 cmd.append(f"--depth={depth}")
-            ctx.run([*cmd, project.url, base_ref],
+            ctx.run([*cmd, base_url, base_ref],
                     what=f"fetching history of {project.path}")
             if rev_parse(wd, "HEAD") != before:  # cannot happen; never build a moved base
                 raise StepError(f"{project.path} changed while applying {change.label}")
