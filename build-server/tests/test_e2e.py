@@ -385,6 +385,28 @@ def test_pr_for_another_branch(env):
     assert env.contacts_head() == env.shas["tip"]
 
 
+def test_pr_base_and_deeper_history_come_from_fork(env):
+    name = CONTACTS.replace("GrapheneOS/", "tester/")
+    fork = env.remotes / name
+    git(env.tmp, "clone", "-q", "-b", "main", str(env.remotes / CONTACTS), str(fork))
+    git(fork, "fetch", "-q", "origin", "refs/pull/138/head:refs/pull/138/head")
+    git(fork, "checkout", "-qb", "fork-only")
+    # Put the merge base beyond the initial depth of 50.
+    for i in range(50):
+        git(fork, "commit", "-q", "--allow-empty", "-m", str(i))
+    tip = commit(fork, "fork.txt", "fork changes\n", "advance fork branch")
+    api = env.tmp / "api" / name
+    api.mkdir(parents=True)
+    (api / "138.json").write_text('{"base": {"ref": "fork-only"}}')
+
+    p = env.client("build", "emulator", f"https://github.com/{name}/pull/138", "-o", str(env.dl))
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert env.job(1)["applied"][0]["base"] == tip
+    (zip_path,) = env.dl.glob("*.zip")
+    assert zip_path.read_text() == "rewritten on main\nfork changes\nfrom pr 138\n"
+    assert env.contacts_head() == env.shas["tip"]
+
+
 def test_rejected_requests(env):
     p = env.client("build", "emulator", GH + "/pull/999")
     assert p.returncode == 1 and "not found" in p.stderr
