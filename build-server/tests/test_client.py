@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import os
+import shutil
 import subprocess
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -9,6 +10,26 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 CLIENT = Path(__file__).resolve().parents[1] / "client" / "gosbuild"
+
+
+@pytest.mark.skipif(not shutil.which("cmd.exe"), reason="needs Windows cmd.exe")
+@pytest.mark.parametrize("has_py", [True, False])
+def test_windows_launcher_runs_once(tmp_path, has_py):
+    folder = tmp_path / "client folder"
+    folder.mkdir()
+    shutil.copy(CLIENT.with_suffix(".cmd"), folder)
+    (tmp_path / "python.cmd").write_text("@echo python %~nx1 %2 %3\n@exit /b 4\n")
+    if has_py:
+        (tmp_path / "py.cmd").write_text("@echo py %1 %~nx2 %3 %4\n@exit /b 3\n")
+    # Limit the search to the stubs and the system's where.exe.
+    (tmp_path / "run.cmd").write_text(
+        "@echo off\nset PATH=%SystemRoot%\\System32\nset PATHEXT=.COM;.EXE;.BAT;.CMD\n"
+        '"client folder\\gosbuild.cmd" build emulator\n')
+    proc = subprocess.run(["cmd.exe", "/d", "/c", "run.cmd"], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+    assert proc.stdout.strip() == ("py -3 gosbuild build emulator" if has_py
+                                   else "python gosbuild build emulator")
+    assert proc.returncode == (3 if has_py else 4)
 
 
 @pytest.fixture
