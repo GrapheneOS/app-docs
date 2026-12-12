@@ -1,5 +1,6 @@
 import json
 import time
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +9,18 @@ from gosbuild import admin, build, changes, config, disk, store
 from gosbuild.context import StepError
 
 GH = "https://github.com/GrapheneOS/platform_packages_apps_Contacts"
+
+
+def test_example_disk_settings_are_top_level(tmp_path):
+    example = Path(__file__).resolve().parents[1] / "server/config.example.toml"
+    text = example.read_text().replace("# min_free_new_gb = 200", "min_free_new_gb = 7")
+    text = text.replace("# artifacts_keep = 12", "artifacts_keep = 2")
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    cfg = config.load(path)
+    assert cfg.min_free_new_gb == 7
+    assert cfg.artifacts_keep == 2
+    assert cfg.env["USE_CCACHE"] == "1"
 
 
 @pytest.mark.parametrize("url,kind,ref", [
