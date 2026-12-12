@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 import traceback
 
-from . import adevtool, build, disk, gitops, manifest, package, tree
+from . import adevtool, build, disk, gitops, manifest, package, targets, tree
 from .changes import Change
 from .config import Config
 from .context import Cancelled, Context, StepError
@@ -74,6 +74,11 @@ def _run_steps(ctx: Context, target: Target) -> None:
     tree.switch_manifest(ctx, base)
     tree.sync(ctx)
 
+    ctx.phase("validate", f"Checking build target {target.name}")
+    try:
+        targets.validate(cfg, target)
+    except targets.TargetError as e:
+        raise StepError(str(e)) from None
     _apply_changes(ctx, job)
 
     ctx.phase("disk", "Checking disk space")

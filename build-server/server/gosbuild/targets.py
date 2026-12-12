@@ -57,15 +57,21 @@ def devices(cfg: Config) -> list[str]:
     return listed + [d for d in every if d not in listed]
 
 
-def resolve(cfg: Config, name: str) -> Target:
+def parse(cfg: Config, name: str) -> Target:
+    """Normalize a submission without consulting the shared checkout."""
     name = name.strip().lower()
     if not _NAME.match(name):
         raise TargetError(f"invalid target name {name!r}")
     for alias, product in cfg.emulators.items():
         if name in (alias, product):
             return Target(alias, product, "emulator")
-    known = devices(cfg)
-    if name in known:
-        return Target(name, name, "device")
-    raise TargetError(
-        f"unknown target {name!r}. Available: {', '.join([*cfg.emulators, *known])}")
+    return Target(name, name, "device")
+
+
+def validate(cfg: Config, target: Target) -> None:
+    """Check device availability in the revision synced for this job."""
+    if target.kind == "device":
+        known = devices(cfg)
+        if target.name not in known:
+            raise TargetError(
+                f"unknown target {target.name!r}. Available: {', '.join([*cfg.emulators, *known])}")

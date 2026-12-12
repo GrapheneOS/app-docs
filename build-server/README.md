@@ -73,6 +73,9 @@ Options:
 | `--detach` | queue the build and return immediately |
 | `--no-download`, `-o DIR` | skip the download / choose where to save (default: current directory) |
 
+The worker checks that the target and projects exist after syncing the requested
+revision. A detached job can fail these checks after it enters the queue.
+
 While it runs you see the queue, each step, and the build progress. **Ctrl+C
 only stops watching**: the build goes on. If the connection drops, the client
 reconnects by itself.
