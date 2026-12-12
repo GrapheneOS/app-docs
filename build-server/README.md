@@ -95,11 +95,14 @@ gosbuild flash ZIP|ID     unpack and flash with fastboot (--wipe to erase data)
 
 The download is `gos-<target>-<variant>-job<N>-<date>.zip` with the images
 that a normal `m` produces, plus `BUILD_INFO.txt` listing exactly what was
-built. `gosbuild flash` unpacks it and runs `fastboot flashall`; by hand:
+built. Connect only the phone you want to flash. `gosbuild flash` requires
+exactly one device in `fastboot devices` and uses its serial number for
+flashing and wiping. To flash by hand, replace `SERIAL` with that number.
 
 ```
 unzip gos-tokay-userdebug-job12-....zip -d build12
-ANDROID_PRODUCT_OUT=build12 fastboot flashall
+fastboot devices
+ANDROID_PRODUCT_OUT=build12 fastboot -s SERIAL flashall
 ```
 
 The phone must be in bootloader mode with an unlocked bootloader, and

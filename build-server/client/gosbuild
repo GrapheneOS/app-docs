@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -703,16 +704,24 @@ def cmd_flash(cfg, args):
                 raise Fail("%s is not a device build (no android-info.txt)" % source,
                            "Emulator images are not flashed; see the README.")
             z.extractall(directory)
-    devices = subprocess.run([fastboot, "devices"], stdout=subprocess.PIPE).stdout.decode()
-    if not devices.strip():
+    devices = subprocess.run([fastboot, "devices"], stdout=subprocess.PIPE)
+    if devices.returncode:
+        raise Fail("fastboot devices failed (exit code %d)" % devices.returncode)
+    if not devices.stdout.strip():
         raise Fail("no device in bootloader (fastboot) mode is connected",
                    "Power the phone off, hold Volume Down and press Power, connect the cable. "
                    "The bootloader must be unlocked.")
-    ui.line("Device: " + devices.strip().replace("\n", ", "))
+    match = re.fullmatch(rb"([A-Za-z0-9][A-Za-z0-9._:-]*)[ \t]+fastboot", devices.stdout.strip())
+    if not match:
+        raise Fail("expected exactly one fastboot device with a usable serial number",
+                   "Disconnect other devices and check the output of fastboot devices.")
+    serial = match.group(1).decode("ascii")
+    ui.line("Device: " + serial)
     ui.line("Flashing the OS images from %s (firmware is left as it is)%s" % (
         directory, "; ALL DATA WILL BE WIPED" if args.wipe else ""))
     env = dict(os.environ, ANDROID_PRODUCT_OUT=os.path.abspath(directory))
-    code = subprocess.call([fastboot] + (["-w"] if args.wipe else []) + ["flashall"], env=env)
+    cmd = [fastboot, "-s", serial] + (["-w"] if args.wipe else []) + ["flashall"]
+    code = subprocess.call(cmd, env=env)
     if code != 0:
         raise Fail("fastboot failed (exit code %d)" % code,
                    "If it complains about a version or a missing partition, update "
