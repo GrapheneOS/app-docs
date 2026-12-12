@@ -1,8 +1,11 @@
+import json
 import time
+from unittest.mock import Mock
 
 import pytest
 
 from gosbuild import admin, build, changes, config, disk, store
+from gosbuild.context import StepError
 
 GH = "https://github.com/GrapheneOS/platform_packages_apps_Contacts"
 
@@ -74,6 +77,72 @@ def test_disk_lru(tmp_path):
     assert [d.name for d in dirs] == ["husky-user", "emu-userdebug", "tokay-userdebug"]
     assert disk.pick_victim(dirs, tmp_path / "husky-user").name == "emu-userdebug"
     assert disk.pick_victim(dirs[:1], tmp_path / "husky-user") is None
+
+
+def test_evict_only_managed_outputs(tmp_path):
+    cfg = config.Config(out_base=tmp_path / "out", tree=tmp_path / "tree")
+    ctx = Mock(cfg=cfg)
+    managed = cfg.out_dir("tokay", "user")
+    disk.mark_used(managed, "tokay", "user", 1)
+    other = cfg.out_dir("husky", "user")
+    other.mkdir()
+    (other / "keep").write_text("unmanaged")
+    with pytest.raises(StepError):
+        disk.ensure_space(ctx, other)
+    assert disk.evict_one(ctx, protect=None)
+    assert not managed.exists()
+    assert not disk.evict_one(ctx, protect=None)
+    assert (other / "keep").read_text() == "unmanaged"
+    with pytest.raises(StepError):
+        disk.delete_dir(ctx, other)
+    with pytest.raises(StepError):
+        disk.mark_used(other, "husky", "user", 2)
+    assert not (other / disk.MARKER).exists()
+
+
+def test_disk_skips_invalid_markers_and_links(tmp_path):
+    cfg = config.Config(out_base=tmp_path / "out")
+    out = cfg.out_dir("tokay", "user")
+    out.mkdir(parents=True)
+    marker = out / disk.MARKER
+    meta = dict(product="tokay", variant="user", last_used=1, last_job=2)
+    for data in ["{", "[]", "{}", json.dumps(dict(meta, product="husky")),
+                 json.dumps(dict(meta, last_used="invalid")), json.dumps(dict(meta, last_job=None))]:
+        marker.write_text(data)
+        assert disk.list_out_dirs(cfg) == []
+    external = tmp_path / "external" / out.name
+    disk.mark_used(external, "tokay", "user", 1)
+    marker.unlink()
+    marker.symlink_to(external / disk.MARKER)
+    assert disk.list_out_dirs(cfg) == []
+    out.rename(tmp_path / "moved")
+    out.symlink_to(external)
+    assert disk.list_out_dirs(cfg) == []
+
+
+def test_purge_only_managed_trash(tmp_path):
+    cfg = config.Config(out_base=tmp_path)
+    old = cfg.out_dir("tokay", "user")
+    disk.mark_used(old, "tokay", "user", 1)
+    trash = old.rename(tmp_path / ".trash-tokay-user-123")
+    other = tmp_path / ".trash-husky-user-123"
+    other.mkdir()
+    disk.purge_trash(cfg)
+    assert not trash.exists()
+    assert other.is_dir()
+
+
+def test_admin_rm_out_requires_marker(tmp_path, monkeypatch):
+    cfg = config.Config(out_base=tmp_path / "out", state_dir=tmp_path)
+    monkeypatch.setattr(config, "load", lambda path: cfg)
+    path = cfg.out_dir("tokay", "user")
+    disk.mark_used(path, "tokay", "user", 1)
+    assert admin.main(["rm-out", path.name]) == 0
+    assert not path.exists()
+    path.mkdir()
+    with pytest.raises(SystemExit, match="no build output"):
+        admin.main(["rm-out", path.name])
+    assert path.exists()
 
 
 def test_users(tmp_path):

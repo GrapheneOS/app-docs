@@ -139,8 +139,9 @@ The client prints the step that failed and the relevant part of the output
 * Testers have no shell. Their keys are bound in `~build/.ssh/authorized_keys`
   to `/opt/gosbuild/bin/gosbuild-ssh`, which only accepts queue requests.
 * Every target/variant pair gets its own output directory
-  `/build/out/<product>-<variant>`, created when first ordered. When free space
-  falls below the limits in the config, the least recently used output
+  `/build/out/<product>-<variant>`, created when first ordered. Only directories
+  with a matching `.gosbuild-out.json` marker are reused or deleted. When free
+  space falls below the limits in the config, the least recently used output
   directory is deleted (never the one being built), before and during a build.
   Finished downloads live in `/var/lib/gosbuild/artifacts` (the last 12).
 * Builds run arbitrary code from the given links as the `build` user. Keep
