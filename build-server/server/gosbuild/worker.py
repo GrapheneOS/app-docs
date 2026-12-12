@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     recover(cfg, store, cgroup)
 
     while not stop["flag"]:
-        job = None if store.paused() else store.claim_next()
+        job = store.claim_next()
         if job is None:
             time.sleep(POLL)
             continue

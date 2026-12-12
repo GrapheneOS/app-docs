@@ -67,6 +67,20 @@ def test_store_queue(tmp_path):
     assert s.claim_next() is None
 
 
+def test_pause_blocks_claim_until_resume(tmp_path):
+    worker = store.Store(tmp_path)
+    worker.init_dirs()
+    job = worker.create({"user": "alice"})
+    administrator = store.Store(tmp_path)
+    administrator.set_paused("admin", "maintenance")
+    assert worker.claim_next() is None
+    assert worker.load(job["id"])["state"] == store.QUEUED
+    administrator.clear_paused()
+    assert worker.claim_next()["id"] == job["id"]
+    administrator.set_paused("admin")
+    assert worker.load(job["id"])["state"] == store.RUNNING
+
+
 def test_disk_lru(tmp_path):
     cfg = config.Config(out_base=tmp_path)
     for i, name in enumerate(["tokay-userdebug", "husky-user", "emu-userdebug"]):
