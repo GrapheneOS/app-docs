@@ -20,7 +20,11 @@ import subprocess, sys, xml.etree.ElementTree as ET
 from pathlib import Path
 top = Path.cwd()
 if sys.argv[1] == "init":
-    (top / ".repo/branch").write_text(sys.argv[sys.argv.index("-b") + 1])
+    branch = sys.argv[sys.argv.index("-b") + 1]
+    (top / ".repo/branch").write_text(branch)
+    manifest = top / ".repo/branches" / branch
+    if manifest.is_file():
+        (top / ".repo/manifests/default.xml").write_text(manifest.read_text())
     sys.exit(0)
 assert sys.argv[1] == "sync", sys.argv
 root = ET.parse(top / ".repo/manifests/default.xml").getroot()
@@ -227,6 +231,34 @@ def test_emulator_build_with_pr(env):
     assert env.contacts_head() == env.shas["tip"]  # the tree is back to default
     assert not (env.tmp / "state/tree-dirty").exists()
     assert "Already downloaded" in env.client("download", "1", "-o", str(env.dl)).stdout
+
+
+def test_build_selects_manifest_before_sync(env):
+    repo = env.tree / ".repo"
+    manifest = repo / "manifests/default.xml"
+    development = manifest.read_text()
+    release = development.replace('path="packages/apps/Contacts"',
+                                  f'path="packages/apps/Contacts" revision="{env.shas["base"]}"')
+    tag = "2026120400"
+    (repo / "branches/refs/tags").mkdir(parents=True)
+    (repo / "branches/17").write_text(development)
+    (repo / "branches/refs/tags" / tag).write_text(release)
+
+    # The checkout was provisioned at a release, without a gosbuild switch marker.
+    manifest.write_text(release)
+    (repo / "branch").write_text(f"refs/tags/{tag}")
+    p = env.client("build", "emulator", "-o", str(env.dl))
+    assert p.returncode == 0, p.stdout
+    (latest,) = env.dl.glob("*-job1-*.zip")
+    assert latest.read_text() == "base\nupstream 2\n"
+    assert (repo / "branch").read_text() == "17"
+
+    p = env.client("build", "emulator", "--base", tag, "-o", str(env.dl))
+    assert p.returncode == 0, p.stdout
+    (tagged,) = env.dl.glob("*-job2-*.zip")
+    assert tagged.read_text() == "base\n"
+    assert (repo / "branch").read_text() == "17"
+    assert env.contacts_head() == env.shas["tip"]
 
 
 def test_device_build_user_with_commit_and_branch(env):
