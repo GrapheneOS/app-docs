@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -377,11 +378,30 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def download_stat(path):
+    """A partial file may be resumed in place, so it must not alias another file."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise Fail("unsafe download path: %s" % path)
+    return info
+
+
 def receive(call, header, dest, label):
     """Append the bytes that follow a `file` header to dest."""
     total, offset = header["size"], header.get("offset", 0)
     got, started, last = offset, time.time(), 0.0
-    with open(dest, "ab" if offset else "wb") as f:
+    # Create exclusively or verify the existing file before the first write.
+    previous = download_stat(dest)
+    with open(dest, "r+b" if previous else "xb") as f:
+        if previous and not os.path.samestat(previous, os.fstat(f.fileno())):
+            raise Fail("download path changed: %s" % dest)
+        if offset:
+            f.seek(0, os.SEEK_END)
+        else:
+            f.truncate()
         while got < total:
             chunk = call.read(min(1 << 18, total - got))
             if not chunk:
@@ -408,18 +428,24 @@ def download(cfg, job_id, directory):
     if artifact.get("expired"):
         raise Fail("the build of job %s was already deleted from the server to free up space"
                    % job["id"], "Build it again.")
+    # The server produces gos-*.zip archives. This portable subset also excludes
+    # Windows device names, drives and alternate data streams.
+    name = artifact.get("name")
+    if not isinstance(name, str) or not re.fullmatch(r"gos-[A-Za-z0-9_.-]+\.zip", name):
+        raise Fail("invalid artifact filename from the server")
     os.makedirs(directory, exist_ok=True)
-    dest = os.path.join(directory, artifact["name"])
+    dest = os.path.join(directory, name)
     part = dest + ".part"
-    if os.path.exists(dest) and os.path.getsize(dest) == artifact["size"] \
-            and sha256_of(dest) == artifact["sha256"]:
+    existing = download_stat(dest)
+    if existing and existing.st_size == artifact["size"] and sha256_of(dest) == artifact["sha256"]:
         ui.line("Already downloaded: %s" % dest)
         return dest
     ui.line("Downloading %s (%s) to %s" % (artifact["name"], size_text(artifact["size"]),
                                             os.path.abspath(directory)))
     lost_since = None
     while True:
-        offset = os.path.getsize(part) if os.path.exists(part) else 0
+        partial = download_stat(part)
+        offset = partial.st_size if partial else 0
         if offset > artifact["size"]:
             os.remove(part)
             offset = 0
