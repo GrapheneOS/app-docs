@@ -189,6 +189,19 @@ class Context:
                     if on_line:
                         on_line(line)
 
+        def check_interruption() -> None:
+            nonlocal interrupted, killed_at
+            if interrupted is None:
+                interrupted = self.interrupted()
+                if interrupted is not None:
+                    self.log(f"[gosbuild] interrupting: {interrupted}")
+                    self._signal(proc, signal.SIGTERM)
+                    killed_at = time.monotonic()
+            elif killed_at is not None and time.monotonic() - killed_at > 15:
+                self._signal(proc, signal.SIGKILL)
+                self.kill_stragglers()
+                killed_at = None
+
         try:
             while True:
                 ready, _, _ = select.select([fd], [], [], 1.0)
@@ -204,22 +217,22 @@ class Context:
                     idle_after_exit += 1
                     if idle_after_exit >= 3:
                         break
-                if interrupted is None:
-                    interrupted = self.interrupted()
-                    if interrupted is not None:
-                        self.log(f"[gosbuild] interrupting: {interrupted}")
-                        self._signal(proc, signal.SIGTERM)
-                        killed_at = time.monotonic()
-                elif killed_at and time.monotonic() - killed_at > 15:
-                    self._signal(proc, signal.SIGKILL)
-                    self.kill_stragglers()
-                    killed_at = None
-        finally:
-            if proc.poll() is None and interrupted is None:
-                # Reached only on an unexpected error in the loop above.
+                check_interruption()
+
+            # The command can close or redirect its output long before it exits.
+            while True:
+                try:
+                    rc = proc.wait(timeout=1.0)
+                    break
+                except subprocess.TimeoutExpired:
+                    check_interruption()
+        except BaseException:
+            if proc.poll() is None:
                 self._signal(proc, signal.SIGKILL)
+                proc.wait()
+            raise
+        finally:
             proc.stdout.close()
-        rc = proc.wait()
         if pending:
             feed(b"\n")
         if interrupted is not None:

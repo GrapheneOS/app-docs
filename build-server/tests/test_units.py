@@ -1,12 +1,13 @@
 import json
 import time
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from gosbuild import admin, build, changes, config, disk, store
-from gosbuild.context import StepError
+from gosbuild.context import Cancelled, Context, StepError
 
 GH = "https://github.com/GrapheneOS/platform_packages_apps_Contacts"
 
@@ -64,6 +65,25 @@ def test_failure_summary(tmp_path):
     assert "foo.c:1" in build.summarize_failure(tmp_path, time.time() - 5, ["noise"])
     tail = ["ok", "ok", "error: bad Android.bp", "more"]
     assert build.summarize_failure(tmp_path, time.time() + 100, tail).endswith("more")
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_run_waits_after_output_closes(tmp_path, code):
+    with closing(Context(config.Config(), None, None, tmp_path / "log")) as ctx:
+        result = ctx.run(["sh", "-c", f"printf partial; exec 1>&- 2>&-; sleep 0.1; exit {code}"],
+                         check=False)
+    assert result.rc == code
+    assert result.tail == ["partial"]
+
+
+def test_run_honors_cancel_after_output_closes(tmp_path):
+    s = store.Store(tmp_path)
+    s.init_dirs()
+    job = s.create({"user": "alice"})
+    with closing(Context(config.Config(), s, job, s.log_path(job["id"]))) as ctx:
+        with pytest.raises(Cancelled, match="alice"):
+            ctx.run(["sh", "-c", "exec 1>&- 2>&-; sleep 0.1; printf alice >cancel; sleep 4"],
+                    cwd=s.job_dir(job["id"]))
 
 
 def test_store_queue(tmp_path):
