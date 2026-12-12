@@ -66,13 +66,12 @@ def _run_steps(ctx: Context, target: Target) -> None:
     if reset:
         ctx.msg(f"Discarded leftover modifications in {len(reset)} project(s)")
 
-    if job.get("base"):
-        ctx.phase("sync", f"Syncing sources to release {job['base']}")
-        tree.switch_manifest(ctx, job["base"])
+    base = job.get("base")
+    if base:
+        ctx.phase("sync", f"Syncing sources to release {base}")
     else:
-        ctx.phase("sync", "Syncing sources to the latest state")
-        if tree.base_marker(ctx).exists():  # left behind by a job that could not restore
-            tree.switch_manifest(ctx, None)
+        ctx.phase("sync", f"Syncing sources to the latest state of {cfg.manifest_branch}")
+    tree.switch_manifest(ctx, base)
     tree.sync(ctx)
 
     _apply_changes(ctx, job)
