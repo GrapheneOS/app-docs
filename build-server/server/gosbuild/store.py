@@ -129,8 +129,10 @@ class Store:
         return sorted(jobs, key=lambda j: (j["state"] != RUNNING, j.get("priority", 0), j["id"]))
 
     def claim_next(self) -> dict | None:
-        """Move the next queued job to running and return it."""
+        """Unless paused, move the next queued job to running and return it."""
         with self.lock():
+            if self.paused() is not None:
+                return None
             queued = [j for j in self.active() if j["state"] == QUEUED]
             if not queued:
                 return None
@@ -183,8 +185,10 @@ class Store:
         return read_json(self.root / "paused")
 
     def set_paused(self, by: str, reason: str = "") -> None:
-        write_json_atomic(self.root / "paused", {"by": by, "reason": reason, "since": time.time()})
+        with self.lock():
+            write_json_atomic(self.root / "paused",
+                              {"by": by, "reason": reason, "since": time.time()})
 
     def clear_paused(self) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(self.root / "paused")
+        with self.lock():
+            (self.root / "paused").unlink(missing_ok=True)
