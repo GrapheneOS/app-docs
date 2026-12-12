@@ -3,6 +3,7 @@ import importlib.util
 import os
 import shutil
 import subprocess
+import zipfile
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
@@ -59,6 +60,32 @@ def test_flash_selects_serial(client, fastboot, tmp_path, wipe):
     assert devices.call_args.args[0] == ["fastboot", "devices"]
     assert flash.call_count == 1
     assert flash.call_args.args[0] == ["fastboot", "-s", "ABC123"] + (["-w"] if wipe else []) + ["flashall"]
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_flash_zip_uses_fresh_directory(client, fastboot, tmp_path, code):
+    devices, flash = fastboot
+    devices.return_value = subprocess.CompletedProcess([], 0, b"ABC123\t fastboot\n")
+    archive = tmp_path / "build.zip"
+    old = tmp_path / "build"
+    old.mkdir()
+    (old / "fastboot-info.txt").write_text("old commands")
+    (old / "boot.img").write_bytes(b"old")
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("android-info.txt", "board=tokay")
+        z.writestr("system.img", b"new")
+
+    def inspect_images(cmd, env):
+        directory = Path(env["ANDROID_PRODUCT_OUT"])
+        assert {p.name for p in directory.iterdir()} == {"android-info.txt", "system.img"}
+        assert (directory / "system.img").read_bytes() == b"new"
+        return code
+
+    flash.side_effect = inspect_images
+    assert client.main(["flash", str(archive)]) == code
+    assert not Path(flash.call_args.kwargs["env"]["ANDROID_PRODUCT_OUT"]).exists()
+    assert (old / "boot.img").read_bytes() == b"old"
+    assert not (old / "system.img").exists()
 
 
 @pytest.mark.parametrize("code,listing", [

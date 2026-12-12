@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 
@@ -721,15 +722,19 @@ def cmd_flash(cfg, args):
         raise Fail("the `fastboot` program was not found",
                    "Install Android SDK Platform-Tools and add them to PATH.", EXIT_USAGE)
     if os.path.isdir(source):
-        directory = source
-    else:
-        directory = source[:-4] if source.lower().endswith(".zip") else source + ".unpacked"
+        return flash_directory(fastboot, source, args.wipe)
+    parent = os.path.dirname(os.path.abspath(source))
+    with tempfile.TemporaryDirectory(prefix="gosbuild-", dir=parent) as directory:
         ui.line("Unpacking %s ..." % source)
         with zipfile.ZipFile(source) as z:
             if "android-info.txt" not in z.namelist():
                 raise Fail("%s is not a device build (no android-info.txt)" % source,
                            "Emulator images are not flashed; see the README.")
             z.extractall(directory)
+        return flash_directory(fastboot, directory, args.wipe)
+
+
+def flash_directory(fastboot, directory, wipe):
     devices = subprocess.run([fastboot, "devices"], stdout=subprocess.PIPE)
     if devices.returncode:
         raise Fail("fastboot devices failed (exit code %d)" % devices.returncode)
@@ -744,9 +749,9 @@ def cmd_flash(cfg, args):
     serial = match.group(1).decode("ascii")
     ui.line("Device: " + serial)
     ui.line("Flashing the OS images from %s (firmware is left as it is)%s" % (
-        directory, "; ALL DATA WILL BE WIPED" if args.wipe else ""))
+        directory, "; ALL DATA WILL BE WIPED" if wipe else ""))
     env = dict(os.environ, ANDROID_PRODUCT_OUT=os.path.abspath(directory))
-    cmd = [fastboot, "-s", serial] + (["-w"] if args.wipe else []) + ["flashall"]
+    cmd = [fastboot, "-s", serial] + (["-w"] if wipe else []) + ["flashall"]
     code = subprocess.call(cmd, env=env)
     if code != 0:
         raise Fail("fastboot failed (exit code %d)" % code,
