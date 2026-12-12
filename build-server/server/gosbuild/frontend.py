@@ -272,7 +272,8 @@ class Session:
 
     def cmd_status(self, req: dict) -> None:
         cfg = self.cfg
-        if req.get("id") is not None:
+        # A missing field requests the queue. An explicit null requests the user's latest job.
+        if "id" in req:
             self.send("job", job=self.summary(self.find_job(req["id"]), full=True))
             return
         jobs = self.store.jobs()

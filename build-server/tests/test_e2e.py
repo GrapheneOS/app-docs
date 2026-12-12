@@ -233,6 +233,19 @@ def test_emulator_build_with_pr(env):
     assert "Already downloaded" in env.client("download", "1", "-o", str(env.dl)).stdout
 
 
+def test_download_defaults_to_callers_latest_job(env):
+    p = env.client("download", "-o", str(env.dl))
+    assert p.returncode == 1 and "no jobs yet" in p.stderr
+    for user in ("alice", "bob"):
+        assert env.client("build", "emulator", "--no-download", user=user).returncode == 0
+    assert "Recently finished" in env.client("status").stdout
+    p = env.client("download", "-o", str(env.dl))
+    assert p.returncode == 0, p.stderr
+    (download,) = env.dl.iterdir()
+    assert download.name == env.job(1)["artifact"]["name"]
+    assert hashlib.sha256(download.read_bytes()).hexdigest() == env.job(1)["artifact"]["sha256"]
+
+
 def test_build_selects_manifest_before_sync(env):
     repo = env.tree / ".repo"
     manifest = repo / "manifests/default.xml"

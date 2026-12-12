@@ -90,7 +90,7 @@ gosbuild status [ID]      the queue and recent jobs, or the details of one job
 gosbuild attach [ID]      watch a job again (default: your latest)
 gosbuild cancel [ID]      cancel your job
 gosbuild log [ID]         the complete server log of a job (--tail N for the end)
-gosbuild download [ID]    download a finished build (resumes interrupted downloads)
+gosbuild download [ID]    download or resume a finished build (default: your latest job)
 gosbuild flash ZIP|ID     unpack and flash with fastboot (--wipe to erase data)
 ```
 
