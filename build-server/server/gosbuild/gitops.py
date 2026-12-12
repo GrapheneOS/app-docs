@@ -221,9 +221,11 @@ def apply_change(ctx: Context, tree: Path, project: Project, change: Change,
                 f"cannot verify that {change.label} includes the earlier revision "
                 f"{before[:12]} of {project.path} with --as-is",
                 hint="List related revisions oldest first, or omit --as-is to combine changes.")
-        if change.pick:
+        if as_is:
+            applicable = True
+        elif change.pick:
             applicable = rev_parse(wd, target + "^") is not None
-        elif as_is or is_ancestor(wd, "HEAD", target) or have_merge_base(wd, "HEAD", target):
+        elif is_ancestor(wd, "HEAD", target) or have_merge_base(wd, "HEAD", target):
             applicable = True
         else:
             # The change forked from an older commit of the base branch than
@@ -245,23 +247,19 @@ def apply_change(ctx: Context, tree: Path, project: Project, change: Change,
             hint="The change is based on a very old or unrelated state. Rebase it onto the "
                  "current branch, or build it exactly as it is with --as-is.")
 
-    if change.pick:
+    if as_is:
+        checkout_detached(wd, target)
+        mode = "checked out as is"
+    elif change.pick:
         parents = git(wd, "rev-list", "--parents", "-n", "1", target).stdout.split()
         if len(parents) > 2:
             raise StepError(f"{change.label} is a merge commit and cannot be applied on its own",
                             hint="Link to the pull request or the branch instead.")
-        if as_is:
-            checkout_detached(wd, target)
-            mode = "checked out as is"
-        else:
-            proc = git(wd, "cherry-pick", "--allow-empty", "--keep-redundant-commits", target,
-                       check=False)
-            if proc.returncode != 0:
-                _conflict(wd, project, change, proc.stdout, "cherry-pick")
-            mode = "cherry-picked"
-    elif as_is:
-        checkout_detached(wd, target)
-        mode = "checked out as is"
+        proc = git(wd, "cherry-pick", "--allow-empty", "--keep-redundant-commits", target,
+                   check=False)
+        if proc.returncode != 0:
+            _conflict(wd, project, change, proc.stdout, "cherry-pick")
+        mode = "cherry-picked"
     else:
         proc = git(wd, "merge", "--no-edit", "-m", f"gosbuild: merge {change.label}", target,
                    check=False)
