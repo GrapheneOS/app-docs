@@ -7,6 +7,7 @@ import os
 import subprocess
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 from .changes import Change
 from .context import Context, StepError
@@ -148,7 +149,9 @@ def pr_target_branch(ctx: Context, change: Change) -> str | None:
     template = ctx.cfg.pr_api.get(change.host)
     if change.kind != "pr" or not template:
         return None
-    url = template.format(owner=change.owner, repo=change.repo, number=change.number)
+    # GitLab's {owner}%2F{repo} must stay a single path segment even for subgroups.
+    url = template.format(owner=quote(change.owner, safe=""), repo=quote(change.repo, safe=""),
+                          number=change.number)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "gosbuild",
                                                    "Accept": "application/json"})

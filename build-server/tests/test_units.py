@@ -1,3 +1,4 @@
+import io
 import json
 import time
 from contextlib import closing
@@ -6,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from gosbuild import admin, build, changes, config, disk, store
+from gosbuild import admin, build, changes, config, disk, gitops, store
 from gosbuild.context import Cancelled, Context, StepError
 
 GH = "https://github.com/GrapheneOS/platform_packages_apps_Contacts"
@@ -44,6 +45,16 @@ def test_parse_pr_at_commit_and_commit():
     assert (c.kind, c.sha, c.pick) == ("commit", sha, True)
     c = changes.parse("packages/apps/Foo=" + GH + "/pull/1")
     assert c.path == "packages/apps/Foo"
+
+
+def test_gitlab_subgroups_in_mr_lookup(monkeypatch):
+    change = changes.parse("https://gitlab.com/group/sub/team/app/-/merge_requests/7")
+    lookup = Mock(return_value=io.BytesIO(b'{"target_branch":"main"}'))
+    monkeypatch.setattr("urllib.request.urlopen", lookup)
+    assert gitops.pr_target_branch(Mock(cfg=config.Config()), change) == "main"
+    assert lookup.call_args.args[0].full_url == (
+        "https://gitlab.com/api/v4/projects/group%2Fsub%2Fteam%2Fapp/merge_requests/7")
+    assert change.clone_url == "https://gitlab.com/group/sub/team/app"
 
 
 @pytest.mark.parametrize("bad", ["", "tokay", "https://example.com/a/b/pull/1", GH,
