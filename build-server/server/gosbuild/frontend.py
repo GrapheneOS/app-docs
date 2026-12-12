@@ -127,7 +127,7 @@ class Session:
     def cmd_submit(self, req: dict) -> None:
         cfg = self.cfg
         try:
-            target = targets.resolve(cfg, str(req.get("target", "")))
+            target = targets.parse(cfg, str(req.get("target", "")))
         except targets.TargetError as e:
             raise RequestError(str(e)) from None
         variant = req.get("variant") or cfg.default_variant
@@ -149,16 +149,8 @@ class Session:
         except changes_mod.ChangeError as e:
             raise RequestError(str(e)) from None
 
-        warnings = []
-        if base is None:
-            # With a release tag the project list may differ; the job checks it.
-            mf = manifest.load(cfg.tree)
-            try:
-                for change in parsed:
-                    mf.find(change.repo, change.owner, change.path)
-            except manifest.ManifestError as e:
-                raise RequestError(str(e)) from None
-        warnings += self.check_remote(parsed, base)
+        # Only the worker has the requested device list and manifest after sync.
+        warnings = self.check_remote(parsed, base)
 
         spec = {
             "user": self.user, "target": target.name, "product": target.product,

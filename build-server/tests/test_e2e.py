@@ -261,6 +261,34 @@ def test_build_selects_manifest_before_sync(env):
     assert env.contacts_head() == env.shas["tip"]
 
 
+def test_submit_while_checked_out_manifest_lacks_project(env):
+    repo = env.tree / ".repo"
+    manifest = repo / "manifests/default.xml"
+    (repo / "branches").mkdir()
+    (repo / "branches/17").write_text(manifest.read_text())
+    manifest.write_text(manifest.read_text().replace(
+        '<project name="platform_packages_apps_Contacts" path="packages/apps/Contacts"/>', ''))
+    p = env.client("build", "emulator", GH + "/pull/134", "--no-download")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert env.job(1)["applied"][0]["sha"] == env.shas["pr134"]
+
+
+def test_release_only_device(env):
+    wd = env.tmp / "work/GrapheneOS/adevtool"
+    commit(wd, "config/device/legacy.yml", "device:\n  name: legacy\n", "release device")
+    git(env.remotes / "GrapheneOS/adevtool", "fetch", "-q", str(wd), "HEAD:refs/heads/release")
+    repo = env.tree / ".repo"
+    development = (repo / "manifests/default.xml").read_text()
+    (repo / "branches/refs/tags").mkdir(parents=True)
+    (repo / "branches/17").write_text(development)
+    (repo / "branches/refs/tags/2026120400").write_text(development.replace(
+        'name="adevtool"', 'name="adevtool" revision="refs/heads/release"'))
+    p = env.client("build", "legacy", "--base", "2026120400", "--no-download")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert env.job(1)["product"] == "legacy"
+    assert not (env.tree / "vendor/adevtool/config/device/legacy.yml").exists()
+
+
 def test_device_build_user_with_commit_and_branch(env):
     (env.tree / "packages/apps/Contacts/junk").write_text("left behind")  # a dirty tree is reset
     p = env.client("build", "tokay", "user", GH + "/commit/" + env.shas["extra"],
@@ -347,13 +375,21 @@ def test_pr_for_another_branch(env):
 def test_rejected_requests(env):
     p = env.client("build", "emulator", GH + "/pull/999")
     assert p.returncode == 1 and "not found" in p.stderr
-    p = env.client("build", "nosuchphone")
-    assert p.returncode == 1 and "unknown target" in p.stderr
-    p = env.client("build", "emulator", "https://github.com/GrapheneOS/nope/pull/1")
-    assert p.returncode == 1 and "nope" in p.stderr
+    p = env.client("build", "bad-target")
+    assert p.returncode == 1 and "invalid target" in p.stderr
+    p = env.client("build", "emulator", GH + "/pull/x")
+    assert p.returncode == 1 and "unrecognised" in p.stderr
     p = env.client("build", "emulator", "eng")
     assert p.returncode == 1 and "variant" in p.stderr
     assert not list((env.tmp / "state/jobs").iterdir())
+
+
+def test_unknown_device_and_project_fail_after_sync(env):
+    p = env.client("build", "nosuchphone")
+    assert p.returncode == 1 and "unknown target" in p.stdout
+    p = env.client("build", "emulator", "https://github.com/GrapheneOS/nope/pull/1")
+    assert p.returncode == 1 and "nope is not part of the OS tree" in p.stdout
+    assert not list((env.tmp / "out").iterdir())
 
 
 def test_queue_and_cancel(env):
