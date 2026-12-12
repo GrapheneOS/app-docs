@@ -817,8 +817,8 @@ def main(argv=None):
     sp.add_argument("id", nargs="?", type=int)
     sp.add_argument("--tail", type=int, metavar="N", help="only the last N lines")
 
-    sp = sub.add_parser("download", help="download the build of a finished job")
-    sp.add_argument("id", nargs="?", type=int)
+    sp = sub.add_parser("download", help="download a finished build (default: your latest job)")
+    sp.add_argument("id", nargs="?", type=int, help="job number (default: your latest job)")
     sp.add_argument("-o", "--output", default=".", metavar="DIR")
 
     sp = sub.add_parser("flash", help="flash a downloaded build with fastboot")
