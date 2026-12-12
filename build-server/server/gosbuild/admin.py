@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
             if any(j["state"] == RUNNING for j in store.active()):
                 raise SystemExit("a job is running; pause the queue and wait for it first")
             victim = cfg.out_base / args.name
-            if "/" in args.name or args.name.startswith(".") or not victim.is_dir():
+            if "/" in args.name or args.name.startswith(".") or disk.output_marker(victim) is None:
                 raise SystemExit(f"no build output named {args.name}")
             trash = victim.with_name(f".trash-{victim.name}-{int(time.time())}")
             os.rename(victim, trash)

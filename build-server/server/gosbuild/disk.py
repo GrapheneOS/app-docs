@@ -8,6 +8,7 @@ ago is deleted, never the one of the running job.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import threading
 import time
@@ -43,30 +44,63 @@ class OutDir:
         return self.path.name
 
 
+def output_marker(path: Path, *, original_name: str | None = None) -> dict | None:
+    """Only trust a regular marker written for this output, including after a trash rename."""
+    marker = path / MARKER
+    try:
+        if path.is_symlink() or not path.is_dir() or marker.is_symlink() or not marker.is_file():
+            return None
+        meta = read_json(marker)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    product, variant = meta.get("product"), meta.get("variant")
+    if not all(isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", s)
+               for s in (product, variant)):
+        return None
+    if (original_name or path.name) != f"{product}-{variant}":
+        return None
+    used = meta.get("last_used")
+    if (type(used) not in (int, float) or not 0 < used < float("inf")
+            or type(meta.get("last_job")) is not int or meta["last_job"] < 0
+            or not isinstance(meta.get("complete", False), bool)):
+        return None
+    return meta
+
+
+def _require_marker(path: Path) -> dict:
+    meta = output_marker(path)
+    if meta is None:
+        raise StepError(f"refusing to use unmanaged build output {path}",
+                        hint=f"Ask the server administrator to check {path / MARKER}.")
+    return meta
+
+
 def list_out_dirs(cfg: Config) -> list[OutDir]:
-    """Out directories, least recently used first."""
+    """Managed out directories, least recently used first."""
     result = []
     try:
         entries = sorted(cfg.out_base.iterdir())
     except FileNotFoundError:
         return []
     for path in entries:
-        if not path.is_dir() or path.name.startswith("."):
+        if path.name.startswith("."):
             continue
-        meta = read_json(path / MARKER, {})
-        product, _, variant = path.name.rpartition("-")
-        result.append(OutDir(
-            path=path, product=meta.get("product", product), variant=meta.get("variant", variant),
-            last_used=meta.get("last_used") or path.stat().st_mtime,
-            complete=bool(meta.get("complete")),
-        ))
+        meta = output_marker(path)
+        if meta is not None:
+            result.append(OutDir(path, meta["product"], meta["variant"], meta["last_used"],
+                                 meta.get("complete", False)))
     return sorted(result, key=lambda o: o.last_used)
 
 
 def mark_used(path: Path, product: str, variant: str, job_id: int,
               complete: bool | None = None) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    meta = read_json(path / MARKER, {})
+    try:
+        path.mkdir(parents=True)
+        meta = {}
+    except FileExistsError:
+        meta = _require_marker(path)
     meta.update(product=product, variant=variant, last_used=time.time(), last_job=job_id)
     if complete is not None:
         meta["complete"] = complete
@@ -82,6 +116,7 @@ def pick_victim(dirs: list[OutDir], protect: Path | None) -> OutDir | None:
 
 def delete_dir(ctx: Context, path: Path) -> None:
     """Delete a big directory. Renamed first so a half-deleted dir is never reused."""
+    _require_marker(path)
     trash = path.with_name(f".trash-{path.name}-{int(time.time())}")
     os.rename(path, trash)
     ctx.run(["rm", "-rf", "--", trash], what=f"deleting {path}", quiet=True)
@@ -93,7 +128,10 @@ def purge_trash(cfg: Config) -> None:
     except FileNotFoundError:
         return
     for path in entries:
-        if path.name.startswith(".trash-"):
+        if not path.name.startswith(".trash-"):
+            continue
+        name, _, timestamp = path.name.removeprefix(".trash-").rpartition("-")
+        if timestamp.isdigit() and output_marker(path, original_name=name) is not None:
             shutil.rmtree(path, ignore_errors=True)
 
 
@@ -119,7 +157,7 @@ def evict_one(ctx: Context, protect: Path | None) -> bool:
 def ensure_space(ctx: Context, out_dir: Path) -> None:
     """Make room for a build into ``out_dir`` before it starts."""
     cfg = ctx.cfg
-    meta = read_json(out_dir / MARKER, {})
+    meta = _require_marker(out_dir) if out_dir.exists() or out_dir.is_symlink() else {}
     need = cfg.min_free_incremental_gb if meta.get("complete") else cfg.min_free_new_gb
     while free_gb(cfg.out_base) < need:
         ctx.check()
