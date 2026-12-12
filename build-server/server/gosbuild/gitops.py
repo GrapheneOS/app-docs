@@ -209,9 +209,18 @@ def apply_change(ctx: Context, tree: Path, project: Project, change: Change,
     applicable = False
     for i, depth in enumerate(depths):
         ctx.check()
-        target = _resolve_target(ctx, wd, url, change, depth, last=i == len(depths) - 1)
+        last = i == len(depths) - 1
+        target = _resolve_target(ctx, wd, url, change, depth, last=last)
         if target is None:
             continue
+        # Each further exact checkout must preserve every earlier one in this project.
+        if as_is and not fresh and not is_ancestor(wd, before, target):
+            if not last and is_shallow(wd):
+                continue
+            raise StepError(
+                f"cannot verify that {change.label} includes the earlier revision "
+                f"{before[:12]} of {project.path} with --as-is",
+                hint="List related revisions oldest first, or omit --as-is to combine changes.")
         if change.pick:
             applicable = rev_parse(wd, target + "^") is not None
         elif as_is or is_ancestor(wd, "HEAD", target) or have_merge_base(wd, "HEAD", target):

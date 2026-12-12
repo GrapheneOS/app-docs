@@ -68,7 +68,7 @@ Options:
 | Option | Meaning |
 | --- | --- |
 | `--base TAG` | build from a release tag (for example `2026120400`) instead of the latest sources |
-| `--as-is` | use the changes exactly as they are, without merging them into the latest sources |
+| `--as-is` | check out exact revisions. For the same project, list them oldest first. Each revision must contain the previous one. |
 | `--clean` | throw away the previous build output of this target first (slow; only if a build misbehaves) |
 | `--detach` | queue the build and return immediately |
 | `--no-download`, `-o DIR` | skip the download / choose where to save (default: current directory) |

@@ -133,6 +133,7 @@ class Env:
             git(work, "clone", "-q", "--bare", str(wd), str(bare))
         wd = work / CONTACTS
         base = git(wd, "rev-parse", "HEAD")
+        self.shas["base"] = base
 
         def pr(number, name, text, msg, start=base):
             git(wd, "checkout", "-q", "--detach", start)
@@ -267,6 +268,38 @@ def test_conflict_and_as_is(env):
     assert p.returncode == 0
     (zip_path,) = env.dl.glob("*.zip")
     assert zip_path.read_text() == "conflicting\n"
+    assert env.contacts_head() == env.shas["tip"]
+
+
+def test_as_is_rejects_replacing_an_earlier_change(env):
+    p = env.client("build", "emulator", GH + "/pull/134", GH + "/tree/feature",
+                   "--as-is", "-o", str(env.dl))
+    assert p.returncode == 1
+    assert "--as-is" in p.stdout and "packages/apps/Contacts" in p.stdout
+    job = env.job(1)
+    assert job["error"]["phase"] == "apply"
+    assert [a["sha"] for a in job["applied"]] == [env.shas["pr134"]]
+    assert not job.get("artifact")
+    assert env.contacts_head() == env.shas["tip"]
+
+
+def test_as_is_keeps_related_changes_in_one_project(env):
+    p = env.client("build", "emulator", GH + "/tree/main", GH + "/pull/138",
+                   "--as-is", "-o", str(env.dl))
+    assert p.returncode == 0, p.stdout
+    assert [a["sha"] for a in env.job(1)["applied"]] == [env.shas["main"], env.shas["pr138"]]
+    (zip_path,) = env.dl.glob("*.zip")
+    assert zip_path.read_text() == "rewritten on main\nfrom pr 138\n"
+    assert env.contacts_head() == env.shas["tip"]
+
+
+def test_as_is_deepens_history_to_verify_ancestry(env):
+    # The initial depth-2 fetch of the commit stops before the earlier revision.
+    p = env.client("build", "emulator", GH + "/tree/" + env.shas["base"],
+                   GH + "/commit/" + env.shas["extra"], "--as-is", "-o", str(env.dl))
+    assert p.returncode == 0, p.stdout
+    (zip_path,) = env.dl.glob("*.zip")
+    assert zip_path.read_text() == "base\nupstream 2\nextra\n"
     assert env.contacts_head() == env.shas["tip"]
 
 
