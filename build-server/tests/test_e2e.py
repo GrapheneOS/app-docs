@@ -376,6 +376,32 @@ def test_as_is_deepens_history_to_verify_ancestry(env):
     assert env.contacts_head() == env.shas["tip"]
 
 
+def test_as_is_exact_root_commit(env):
+    p = env.client("build", "emulator", GH + "/commit/" + env.shas["base"],
+                   "--as-is", "-o", str(env.dl))
+    assert p.returncode == 0, p.stdout
+    (zip_path,) = env.dl.glob("*.zip")
+    assert zip_path.read_text() == "base\n"
+    assert env.job(1)["applied"][0]["head"] == env.shas["base"]
+    assert env.contacts_head() == env.shas["tip"]
+
+
+def test_as_is_exact_merge_commit(env):
+    wd = env.tmp / "work" / CONTACTS
+    git(wd, "merge", "-q", "-m", "Merge PR 134", env.shas["pr134"])
+    sha = git(wd, "rev-parse", "HEAD")
+    git(env.remotes / CONTACTS, "fetch", "-q", str(wd), "HEAD:refs/heads/merged")
+    link = GH + "/commit/" + sha
+    p = env.client("build", "emulator", link, "--as-is", "-o", str(env.dl))
+    assert p.returncode == 0, p.stdout
+    assert env.job(1)["applied"][0]["head"] == sha
+    (zip_path,) = env.dl.glob("*.zip")
+    assert zip_path.read_text() == "base\nupstream 2\nfrom pr 134\n"
+    p = env.client("build", "emulator", link)
+    assert p.returncode == 1 and "merge commit" in p.stdout
+    assert env.contacts_head() == env.shas["tip"]
+
+
 def test_pr_for_another_branch(env):
     p = env.client("build", "emulator", GH + "/pull/138", "-o", str(env.dl))
     assert p.returncode == 0, p.stdout
