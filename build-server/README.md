@@ -146,7 +146,9 @@ The client prints the step that failed and the relevant part of the output
   with a matching `.gosbuild-out.json` marker are reused or deleted. When free
   space falls below the limits in the config, the least recently used output
   directory is deleted (never the one being built), before and during a build.
-  Finished downloads live in `/var/lib/gosbuild/artifacts` (the last 12).
+  Finished downloads live in `/var/lib/gosbuild/artifacts`. The server keeps
+  the last 12 by default and applies this limit after packaging succeeds.
+  It may remove older downloads earlier to meet `artifacts_min_free_gb`.
 * Builds run arbitrary code from the given links as the `build` user. Keep
   release signing keys and write-capable tokens off this machine, and give
   access only to people you trust with that.

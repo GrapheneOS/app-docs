@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -76,54 +77,72 @@ def _zip(ctx: Context, dest: Path, root: Path, files: list[Path], extra: dict[st
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def expire_artifacts(ctx: Context, keep_job: int) -> None:
-    """Drop the oldest artifacts beyond the retention limits."""
-    cfg, store = ctx.cfg, ctx.store
-    cfg.artifacts_dir.mkdir(parents=True, exist_ok=True)
-    dirs = sorted((int(p.name), p) for p in cfg.artifacts_dir.iterdir()
-                  if p.is_dir() and p.name.isdigit() and int(p.name) != keep_job)
-    while dirs and (len(dirs) >= cfg.artifacts_keep
-                    or disk.free_gb(cfg.artifacts_dir) < cfg.artifacts_min_free_gb):
-        job_id, path = dirs.pop(0)
-        shutil.rmtree(path, ignore_errors=True)
-        job = store.load(job_id)
+def _expire(ctx: Context, path: Path) -> None:
+    job_id = int(path.name)
+    try:
+        shutil.rmtree(path)
+        job = ctx.store.load(job_id)
         if job and job["state"] in TERMINAL and job.get("artifact"):
-            store.update(job_id, artifact={**job["artifact"], "expired": True})
+            ctx.store.update(job_id, artifact={**job["artifact"], "expired": True})
         ctx.log(f"[gosbuild] expired the artifact of job {job_id}")
-    if disk.free_gb(cfg.artifacts_dir) < cfg.artifacts_min_free_gb:
-        raise StepError(
-            f"not enough disk space for the build artifact "
-            f"({disk.free_gb(cfg.artifacts_dir):.0f} GiB free in {cfg.artifacts_dir})",
-            hint="Ask the server administrator to free up space.")
+    except OSError as e:
+        ctx.log(f"[gosbuild] could not expire the artifact of job {job_id}: {e}")
+
+
+def _make_space(ctx: Context) -> list[Path]:
+    """Reclaim only the space needed before packaging. Return remaining outputs oldest first."""
+    cfg = ctx.cfg
+    cfg.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    dirs = sorted((p for p in cfg.artifacts_dir.iterdir()
+                   if p.name.isdigit() and int(p.name) != ctx.job["id"] and p.is_dir()),
+                  key=lambda p: int(p.name))
+    while (free := disk.free_gb(cfg.artifacts_dir)) < cfg.artifacts_min_free_gb:
+        if not dirs:
+            raise StepError(
+                f"not enough disk space for the build artifact "
+                f"({free:.0f} GiB free in {cfg.artifacts_dir})",
+                hint="Ask the server administrator to free up space.")
+        ctx.check()
+        _expire(ctx, dirs.pop(0))
+    return dirs
 
 
 def package(ctx: Context, target: Target, out: Path) -> dict:
     job = ctx.job
-    expire_artifacts(ctx, job["id"])
-    dest_dir = ctx.cfg.artifacts_dir / str(job["id"])
-    shutil.rmtree(dest_dir, ignore_errors=True)
-    dest_dir.mkdir(parents=True)
-    stamp = time.strftime("%Y%m%d-%H%M", time.gmtime())
-    name = f"gos-{job['target']}-{job['variant']}-job{job['id']}-{stamp}.zip"
-    dest = dest_dir / name
-    info = build_info(job)
-    (dest_dir / "BUILD_INFO.txt").write_text(info)
-
     if target.kind == "emulator":
         source = out / EMULATOR_ZIP
-        if not source.exists():
+        if not source.is_file():
             raise StepError(f"the build did not produce {EMULATOR_ZIP}")
-        ctx.run(["cp", "--", source, dest], what="copying the emulator image")
         kind = "emulator-system-image"
     else:
         files = fastboot_files(out)
-        names = {f.name for f in files}
+        names = {f.name for f in files if f.is_file()}
         if "android-info.txt" not in names or not any(n.endswith(".img") for n in names):
             raise StepError(f"the build did not produce flashable images in {out}")
-        _zip(ctx, dest, out, files, {"BUILD_INFO.txt": info})
         kind = "fastboot-images"
 
-    ctx.msg("Computing checksum")
-    artifact = {"name": name, "size": dest.stat().st_size, "sha256": sha256_file(dest),
-                "kind": kind}
+    ctx.check()
+    older = _make_space(ctx)
+    root = ctx.cfg.artifacts_dir
+    stamp = time.strftime("%Y%m%d-%H%M", time.gmtime())
+    name = f"gos-{job['target']}-{job['variant']}-job{job['id']}-{stamp}.zip"
+    with tempfile.TemporaryDirectory(dir=root, prefix=f".job{job['id']}-") as tmp:
+        staging = Path(tmp)
+        dest = staging / name
+        info = build_info(job)
+        (staging / "BUILD_INFO.txt").write_text(info)
+        if target.kind == "emulator":
+            ctx.run(["cp", "--", source, dest], what="copying the emulator image")
+        else:
+            _zip(ctx, dest, out, files, {"BUILD_INFO.txt": info})
+
+        ctx.msg("Computing checksum")
+        artifact = {"name": name, "size": dest.stat().st_size, "sha256": sha256_file(dest),
+                    "kind": kind}
+        ctx.check()
+        staging.rename(root / str(job["id"]))
+
+    # Only a complete replacement counts towards the retention limit.
+    while older and len(older) >= ctx.cfg.artifacts_keep:
+        _expire(ctx, older.pop(0))
     return artifact
