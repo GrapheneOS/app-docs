@@ -503,7 +503,7 @@ def cmd_setup(cfg, args):
     except ConnectionLost:
         raise Fail("could not log in to %s" % args.server,
                    "Your SSH public key must be registered by the server administrator. "
-                   "If you have no key yet: ssh-keygen -t ed25519, then send them the "
+                   "If you have no key yet: ssh-keygen -t ecdsa -b 521, then send them the "
                    ".pub file (never the private key).", EXIT_CONNECTION)
     ui.line("Connected as %s%s. Try: gosbuild targets" % (
         hello.get("user"), " (administrator)" if hello.get("admin") else ""))

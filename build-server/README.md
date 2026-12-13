@@ -20,8 +20,8 @@ You need Python 3.8+ and the OpenSSH client (`ssh`). Both come with Linux and
 macOS; on Windows install Python from python.org (tick "py launcher") and enable
 *OpenSSH Client* in *Optional features*.
 
-1. Create an SSH key if you have none (`ssh-keygen -t ed25519`) and send the
-   **public** file (`~/.ssh/id_ed25519.pub`) to the server administrator.
+1. Create an SSH key if you have none (`ssh-keygen -t ecdsa -b 521`) and send the
+   **public** file (`~/.ssh/id_ecdsa.pub`) to the server administrator.
 2. Get the two files from `client/` (`gosbuild`, and `gosbuild.cmd` for
    Windows) and put them in a directory on your `PATH`.
 3. Tell it where the server is and check that it works:
