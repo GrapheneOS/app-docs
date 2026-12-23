@@ -1,6 +1,7 @@
 import errno
 import io
 import json
+import subprocess
 import time
 from contextlib import closing
 from pathlib import Path
@@ -190,6 +191,24 @@ def test_purge_only_managed_trash(tmp_path):
     disk.purge_trash(cfg)
     assert not trash.exists()
     assert other.is_dir()
+
+
+def test_interrupted_deletion_is_finished_later(tmp_path):
+    cfg = config.Config(out_base=tmp_path)
+    out = cfg.out_dir("tokay", "user")
+    disk.mark_used(out, "tokay", "user", 1)
+    (out / "soong").mkdir()
+
+    def cancelled(cmd, **kwargs):
+        subprocess.run(cmd, check=True)
+        raise Cancelled("alice")
+
+    with pytest.raises(Cancelled):
+        disk.delete_dir(Mock(cfg=cfg, run=cancelled), out)
+    (trash,) = tmp_path.iterdir()
+    assert [p.name for p in trash.iterdir()] == [disk.MARKER]
+    disk.purge_trash(cfg)
+    assert not trash.exists()
 
 
 @pytest.fixture
