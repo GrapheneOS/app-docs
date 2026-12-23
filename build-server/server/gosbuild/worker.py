@@ -10,7 +10,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import __version__, config, disk, pipeline, tree
+from . import __version__, config, disk, package, pipeline, tree
 from .context import Context
 from .store import FAILED, RUNNING, Store
 
@@ -49,6 +49,7 @@ def recover(ctx: Context) -> None:
     ctx.kill_stragglers()
     # First of all: the disk may be too full to record anything.
     disk.purge_trash(ctx.cfg)
+    package.purge_staging(ctx.cfg)
     for job in store.jobs():
         if job["state"] == RUNNING:
             log(f"job {job['id']} was running when the service stopped: marking it failed")
