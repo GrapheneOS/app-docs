@@ -247,7 +247,8 @@ def test_interrupted_deletion_is_finished_later(tmp_path):
 def full_disk(tmp_path, monkeypatch):
     """A running and a queued job; nothing can be written while a build output exists."""
     cfg = config.Config(tree=tmp_path / "tree", out_base=tmp_path / "out",
-                        state_dir=tmp_path / "state")
+                        state_dir=tmp_path / "state", artifacts_dir=tmp_path / "artifacts")
+    cfg.artifacts_dir.mkdir()
     s = store.Store(cfg.state_dir)
     s.init_dirs()
     for user in ("alice", "bob"):
@@ -281,10 +282,17 @@ def test_job_ends_on_a_full_disk(full_disk, monkeypatch):
 
 def test_worker_recovers_on_a_full_disk(full_disk):
     cfg, s, out = full_disk
+    partial = cfg.artifacts_dir / ".job1-abc/gos.zip"
+    finished = cfg.artifacts_dir / "7/gos.zip"
+    for path in (partial, finished):
+        path.parent.mkdir()
+        path.write_bytes(b"image")
     with closing(Context(cfg, s, None, cfg.state_dir / "recovery.log")) as ctx:
         worker.recover(ctx)
     assert not out.exists()
     assert [j["state"] for j in s.jobs()] == [store.FAILED, store.QUEUED]
+    assert list(cfg.artifacts_dir.iterdir()) == [finished.parent]
+    assert finished.exists()
 
 
 @pytest.mark.parametrize("code,state_dir", [(errno.EIO, ""), (errno.ENOSPC, "/proc")])

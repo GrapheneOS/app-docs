@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 from . import disk
+from .config import Config
 from .context import Context, StepError
 from .store import TERMINAL
 from .targets import Target
@@ -75,6 +76,12 @@ def _zip(ctx: Context, dest: Path, root: Path, files: list[Path], extra: dict[st
                     z.write(staging / name, name)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def purge_staging(cfg: Config) -> None:
+    """Delete what packaging left behind when the worker was killed."""
+    for path in cfg.artifacts_dir.glob(".job*-*"):
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _expire(ctx: Context, path: Path) -> None:
