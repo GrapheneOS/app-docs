@@ -107,7 +107,10 @@ def _run_steps(ctx: Context, target: Target) -> None:
 
 
 def run_job(cfg: Config, store: Store, job: dict, cgroup=None, stopping=None) -> dict:
-    """Run a claimed job to completion. Never raises."""
+    """Run a claimed job to completion.
+
+    Raises only when the result cannot be recorded even after making room for it.
+    """
     ctx = Context(cfg, store, job, store.log_path(job["id"]), cgroup=cgroup, stopping=stopping)
     state, error = DONE, None
     try:
@@ -147,6 +150,6 @@ def run_job(cfg: Config, store: Store, job: dict, cgroup=None, stopping=None) ->
         ctx.kill_stragglers()
 
     fields = {"error": error, "phase": None, "phase_title": None, "progress": None}
-    job = store.finish(job["id"], state, **fields)
+    job = disk.write_state(ctx, lambda: store.finish(job["id"], state, **fields))
     ctx.close()
     return job

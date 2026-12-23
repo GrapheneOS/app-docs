@@ -28,11 +28,15 @@ TERMINAL = (DONE, FAILED, CANCELLED)
 
 def write_json_atomic(path: Path, data) -> None:
     tmp = path.with_name(path.name + f".tmp{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def read_json(path: Path, default=None):
@@ -157,10 +161,11 @@ class Store:
 
     def finish(self, job_id: int, state: str, **fields) -> dict:
         job = self.update(job_id, state=state, finished=time.time(), **fields)
-        self.emit(
-            job_id, "end", state=state,
-            error=job.get("error"), artifact=job.get("artifact"),
-        )
+        with contextlib.suppress(OSError):  # followers notice the state without it
+            self.emit(
+                job_id, "end", state=state,
+                error=job.get("error"), artifact=job.get("artifact"),
+            )
         return job
 
     # -- cancellation and pause ---------------------------------------------
