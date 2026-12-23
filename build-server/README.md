@@ -59,7 +59,8 @@ gosbuild build TARGET [user|userdebug] [CHANGE ...] [options]
   `packages/apps/Contacts=https://github.com/someone/my-contacts/pull/3`.
 * A pull request opened against another branch than the one the OS is built
   from (an app developed on `main`, for example) is built on top of that
-  branch; the client says so when it happens.
+  branch; the client says so when it happens. If GitHub or GitLab does not tell
+  the server which branch that is, the job fails: try again later.
 * Everything else is always updated to the latest state first, so a build with
   no changes at all (`gosbuild build tokay`) is "today's GrapheneOS".
 

@@ -102,9 +102,10 @@ class Env:
                  'critical_free_gb = 0\nabort_free_gb = 0\nartifacts_min_free_gb = 0\n'
                  f'[url_rewrites]\n"https://github.com/" = "file://{self.remotes}/"\n'
                  f'[pr_api]\n"github.com" = "file://{tmp}/api/{{owner}}/{{repo}}/{{number}}.json"\n')
-        (tmp / "api" / CONTACTS).mkdir(parents=True)
-        (tmp / "api" / CONTACTS / "138.json").write_text('{"base": {"ref": "main"}}')
-        (tmp / "api" / CONTACTS / "134.json").write_text('{"base": {"ref": "17"}}')
+        self.api = tmp / "api" / CONTACTS
+        self.api.mkdir(parents=True)
+        for number, branch in {134: "17", 135: "17", 136: "17", 137: "17", 138: "main"}.items():
+            (self.api / f"{number}.json").write_text(json.dumps({"base": {"ref": branch}}))
         self.cfg_path.write_text(text)
         for user in ("alice", "bob"):
             (tmp / f"ssh-{user}").write_text(
@@ -409,6 +410,16 @@ def test_pr_for_another_branch(env):
     (zip_path,) = env.dl.glob("*.zip")
     assert zip_path.read_text() == "rewritten on main\nfrom pr 138\n"
     assert env.contacts_head() == env.shas["tip"]
+
+
+def test_unknown_target_branch_fails_the_job(env):
+    (env.api / "138.json").unlink()
+    p = env.client("build", "emulator", GH + "/pull/138")
+    assert p.returncode == 1
+    assert "could not find out which branch" in p.stdout and "--as-is" in p.stdout
+    assert env.contacts_head() == env.shas["tip"]
+    p = env.client("build", "emulator", GH + "/pull/138", "--as-is", "--no-download")
+    assert p.returncode == 0, p.stdout
 
 
 def test_pr_base_and_deeper_history_come_from_fork(env):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote
@@ -16,6 +17,9 @@ from .manifest import Project
 # History depths tried, in order, until a change can be merged. The tree is a
 # depth-1 checkout, so both sides have to be deepened to find a common base.
 DEPTHS = (50, 500, 3000)
+
+# Seconds to wait before asking again which branch a pull request targets.
+LOOKUP_DELAYS = (2, 5)
 
 _IDENTITY = {
     "GIT_AUTHOR_NAME": "gosbuild", "GIT_AUTHOR_EMAIL": "gosbuild@localhost",
@@ -145,23 +149,42 @@ def _resolve_target(ctx: Context, wd: Path, url: str, change: Change, depth: int
 
 
 def pr_target_branch(ctx: Context, change: Change) -> str | None:
-    """The branch a pull request was opened against, or None if unknown."""
+    """The branch a pull request was opened against.
+
+    None if the change is not a pull request or its host has no known API.
+    A failed lookup is an error: the build would silently get the wrong sources.
+    """
+    if change.kind != "pr":
+        return None
     template = ctx.cfg.pr_api.get(change.host)
-    if change.kind != "pr" or not template:
+    if not template:
+        ctx.msg(f"cannot look up on {change.host} which branch {change.label} targets; "
+                "assuming the branch the OS is built from", "warn")
         return None
     # GitLab's {owner}%2F{repo} must stay a single path segment even for subgroups.
     url = template.format(owner=quote(change.owner, safe=""), repo=quote(change.repo, safe=""),
                           number=change.number)
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "gosbuild",
-                                                   "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.load(resp)
-        branch = data.get("target_branch") or (data.get("base") or {}).get("ref")
-        return branch if isinstance(branch, str) and branch else None
-    except Exception as e:  # best effort: without it the change is merged as usual
-        ctx.log(f"[gosbuild] could not look up the target branch of {change.label}: {e}")
-        return None
+    req = urllib.request.Request(url, headers={"User-Agent": "gosbuild",
+                                               "Accept": "application/json"})
+    for delay in (*LOOKUP_DELAYS, None):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.load(resp)
+            branch = data.get("target_branch") or (data.get("base") or {}).get("ref")
+            if not isinstance(branch, str) or not branch:
+                raise ValueError("no target branch in the reply")
+            return branch
+        except Exception as e:
+            ctx.log(f"[gosbuild] looking up the target branch of {change.label} failed: {e}")
+            # Asking again right away does not help against a rate limit or a missing page.
+            refused = isinstance(e, urllib.error.HTTPError) and e.code < 500
+            if refused or delay is None:
+                raise StepError(
+                    f"could not find out which branch {change.label} targets",
+                    detail=f"{change.host}: {e}",
+                    hint="Try again later, or build the change exactly as it is with "
+                         "--as-is.") from None
+            ctx.sleep(delay)
 
 
 def _other_base(ctx: Context, project: Project, change: Change) -> str | None:

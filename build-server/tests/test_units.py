@@ -6,6 +6,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
+from urllib.error import HTTPError
 
 import pytest
 
@@ -58,6 +59,37 @@ def test_gitlab_subgroups_in_mr_lookup(monkeypatch):
     assert lookup.call_args.args[0].full_url == (
         "https://gitlab.com/api/v4/projects/group%2Fsub%2Fteam%2Fapp/merge_requests/7")
     assert change.clone_url == "https://gitlab.com/group/sub/team/app"
+
+
+def http_error(code):
+    return HTTPError("https://api.github.com", code, "failed", {}, None)
+
+
+@pytest.mark.parametrize("failure", [OSError("connection reset"), http_error(502),
+                                     io.BytesIO(b'{"message": "try again"}')])
+def test_target_branch_lookup_is_retried(monkeypatch, failure):
+    monkeypatch.setattr("urllib.request.urlopen", Mock(
+        side_effect=[failure, io.BytesIO(b'{"base": {"ref": "main"}}')]))
+    ctx = Mock(cfg=config.Config())
+    assert gitops.pr_target_branch(ctx, changes.parse(GH + "/pull/1")) == "main"
+    ctx.sleep.assert_called_once()
+
+
+@pytest.mark.parametrize("failure,attempts", [(OSError("connection reset"), 3),
+                                              (http_error(403), 1)])
+def test_target_branch_lookup_failure_is_an_error(monkeypatch, failure, attempts):
+    lookup = Mock(side_effect=failure)
+    monkeypatch.setattr("urllib.request.urlopen", lookup)
+    with pytest.raises(StepError, match="could not find out which branch") as e:
+        gitops.pr_target_branch(Mock(cfg=config.Config()), changes.parse(GH + "/pull/1"))
+    assert str(failure) in e.value.detail
+    assert lookup.call_count == attempts
+
+
+def test_target_branch_of_a_host_without_api():
+    ctx = Mock(cfg=config.Config(pr_api={}))
+    assert gitops.pr_target_branch(ctx, changes.parse(GH + "/pull/1")) is None
+    assert "cannot look up on github.com" in ctx.msg.call_args.args[0]
 
 
 @pytest.mark.parametrize("bad", ["", "tokay", "https://example.com/a/b/pull/1", GH,

@@ -136,6 +136,13 @@ class Context:
         if exc:
             raise exc
 
+    def sleep(self, seconds: float) -> None:
+        """Wait, unless the job is interrupted."""
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            self.check()
+            time.sleep(min(1.0, left))
+
     # -- subprocesses ------------------------------------------------------
 
     def env(self, extra: dict | None = None) -> dict:
