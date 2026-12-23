@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import re
-import time
 from pathlib import Path
 
 from . import gitops, manifest
@@ -66,10 +65,7 @@ def sync(ctx: Context, local: bool = False) -> None:
             delay = 15 * attempt
             ctx.msg(f"repo sync failed (attempt {attempt} of {attempts}), retrying in {delay}s",
                     "warn")
-            deadline = time.monotonic() + delay
-            while time.monotonic() < deadline:
-                ctx.check()
-                time.sleep(1)
+            ctx.sleep(delay)
     raise StepError("repo sync failed", detail="\n".join(res.tail[-40:]),
                     hint="This is usually a network problem or an outage of the source "
                          "hosting. Try again later.")
