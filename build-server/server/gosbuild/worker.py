@@ -43,19 +43,21 @@ def job_cgroup() -> Path | None:
     return None
 
 
-def recover(cfg, store: Store, cgroup: Path | None) -> None:
+def recover(ctx: Context) -> None:
     """Clean up after a worker that died in the middle of a job."""
+    store = ctx.store
+    ctx.kill_stragglers()
+    # First of all: the disk may be too full to record anything.
+    disk.purge_trash(ctx.cfg)
     for job in store.jobs():
         if job["state"] == RUNNING:
             log(f"job {job['id']} was running when the service stopped: marking it failed")
-            store.finish(job["id"], FAILED, phase=None, phase_title=None, progress=None, error={
-                "phase": job.get("phase"), "phase_title": job.get("phase_title"),
-                "summary": "the build service was restarted while the job was running",
-                "detail": "", "hint": "Submit the job again."})
-    disk.purge_trash(cfg)
-    ctx = Context(cfg, store, None, cfg.state_dir / "recovery.log", cgroup=cgroup)
+            error = {"phase": job.get("phase"), "phase_title": job.get("phase_title"),
+                     "summary": "the build service was restarted while the job was running",
+                     "detail": "", "hint": "Submit the job again."}
+            disk.write_state(ctx, lambda: store.finish(
+                job["id"], FAILED, phase=None, phase_title=None, progress=None, error=error))
     try:
-        ctx.kill_stragglers()
         if tree.dirty_marker(ctx).exists() or tree.base_marker(ctx).exists():
             log("the source tree was left modified: restoring it")
             ctx.log(f"\n===== [{time.strftime('%Y-%m-%d %H:%M:%S')}] recovery =====")
@@ -64,8 +66,6 @@ def recover(cfg, store: Store, cgroup: Path | None) -> None:
     except Exception:
         # Every job resets and syncs the tree before it builds, so go on.
         log("could not restore the source tree:\n" + traceback.format_exc())
-    finally:
-        ctx.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -96,10 +96,11 @@ def main(argv: list[str] | None = None) -> int:
     cgroup = job_cgroup()
     log(f"gosbuild worker {__version__}: tree {cfg.tree}, state {cfg.state_dir}, "
         f"job cgroup {cgroup or 'not used'}")
-    recover(cfg, store, cgroup)
+    ctx = Context(cfg, store, None, cfg.state_dir / "recovery.log", cgroup=cgroup)
+    recover(ctx)
 
     while not stop["flag"]:
-        job = store.claim_next()
+        job = disk.write_state(ctx, store.claim_next)
         if job is None:
             time.sleep(POLL)
             continue

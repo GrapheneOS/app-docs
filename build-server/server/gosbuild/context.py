@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import os
 import re
 import select
@@ -60,21 +61,33 @@ class Context:
         self.stopping = stopping or (lambda: False)
         self.abort_reason: StepError | None = None
         self.shielded = False  # set while restoring the tree: nothing may interrupt that
-        self._log = open(log_path, "ab", buffering=0)
+        self._log_path = log_path
+        self._log = None
         self._last_progress = 0.0
         self._last_saved = 0.0
 
     def close(self) -> None:
-        self._log.close()
+        if self._log:
+            self._log.close()
 
     # -- reporting ---------------------------------------------------------
+    #
+    # Best effort: when the disk is full, a job must still get as far as
+    # restoring the tree and recording its result.
+
+    def _write_log(self, data: bytes) -> None:
+        with contextlib.suppress(OSError):
+            if self._log is None:
+                self._log = open(self._log_path, "ab", buffering=0)
+            self._log.write(data)
 
     def log(self, text: str) -> None:
-        self._log.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        self._write_log((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
 
     def emit(self, ev: str, **data) -> None:
         if self.job is not None:
-            self.store.emit(self.job["id"], ev, **data)
+            with contextlib.suppress(OSError):
+                self.store.emit(self.job["id"], ev, **data)
 
     def update_job(self, **changes) -> None:
         if self.job is not None:
@@ -82,7 +95,8 @@ class Context:
 
     def phase(self, name: str, title: str) -> None:
         self.log(f"\n===== [{time.strftime('%Y-%m-%d %H:%M:%S')}] {title} =====")
-        self.update_job(phase=name, phase_title=title, progress=None)
+        with contextlib.suppress(OSError):
+            self.update_job(phase=name, phase_title=title, progress=None)
         self.emit("phase", name=name, title=title)
 
     def msg(self, text: str, level: str = "info") -> None:
@@ -98,7 +112,8 @@ class Context:
         self.emit("progress", pct=pct, done=done, total=total, text=text[:160])
         if now - self._last_saved >= 5.0:
             self._last_saved = now
-            self.update_job(progress={"pct": pct, "done": done, "total": total})
+            with contextlib.suppress(OSError):
+                self.update_job(progress={"pct": pct, "done": done, "total": total})
 
     # -- interruption ------------------------------------------------------
 
@@ -209,7 +224,7 @@ class Context:
                     data = os.read(fd, 65536)
                     if not data:
                         break
-                    self._log.write(data)
+                    self._write_log(data)
                     feed(data)
                 elif proc.poll() is not None:
                     # The command exited but something still holds its output

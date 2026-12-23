@@ -7,6 +7,7 @@ ago is deleted, never the one of the running job.
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
@@ -152,6 +153,23 @@ def evict_one(ctx: Context, protect: Path | None) -> bool:
     ctx.msg(f"Freed {free_gb(cfg.out_base) - before:.0f} GiB, "
             f"{free_gb(cfg.out_base):.0f} GiB free now")
     return True
+
+
+def write_state(ctx: Context, write):
+    """Call ``write``, which updates the job queue, making room for it on a full disk.
+
+    A worker that cannot record the result of a job blocks the whole queue, so
+    old build outputs are deleted until the update succeeds.
+    """
+    cfg = ctx.cfg
+    while True:
+        try:
+            return write()
+        except OSError as e:
+            if (e.errno != errno.ENOSPC
+                    or cfg.state_dir.stat().st_dev != cfg.out_base.stat().st_dev
+                    or not evict_one(ctx, protect=None)):
+                raise
 
 
 def ensure_space(ctx: Context, out_dir: Path) -> None:

@@ -1,3 +1,4 @@
+import errno
 import io
 import json
 import time
@@ -7,7 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from gosbuild import admin, build, changes, config, disk, gitops, store
+from gosbuild import (admin, build, changes, config, disk, gitops, pipeline, store, tree,
+                      worker)
 from gosbuild.context import Cancelled, Context, StepError
 
 GH = "https://github.com/GrapheneOS/platform_packages_apps_Contacts"
@@ -188,6 +190,60 @@ def test_purge_only_managed_trash(tmp_path):
     disk.purge_trash(cfg)
     assert not trash.exists()
     assert other.is_dir()
+
+
+@pytest.fixture
+def full_disk(tmp_path, monkeypatch):
+    """A running and a queued job; nothing can be written while a build output exists."""
+    cfg = config.Config(tree=tmp_path / "tree", out_base=tmp_path / "out",
+                        state_dir=tmp_path / "state")
+    s = store.Store(cfg.state_dir)
+    s.init_dirs()
+    for user in ("alice", "bob"):
+        s.create(dict(user=user, target="tokay", product="tokay", variant="user", kind="device"))
+    s.claim_next()
+    for path in (s.log_path(1), s.events_path(1), cfg.state_dir / "recovery.log"):
+        path.symlink_to("/dev/full")
+    out = cfg.out_dir("tokay", "user")
+    disk.mark_used(out, "tokay", "user", 1)
+    save = store.Store.save
+
+    def save_if_space(self, job):
+        if out.exists():
+            raise OSError(errno.ENOSPC, "No space left on device")
+        save(self, job)
+
+    monkeypatch.setattr(store.Store, "save", save_if_space)
+    return cfg, s, out
+
+
+def test_job_ends_on_a_full_disk(full_disk, monkeypatch):
+    cfg, s, out = full_disk
+    monkeypatch.setattr(pipeline, "_run_steps", lambda ctx, target: ctx.msg("building"))
+    restore = Mock()
+    monkeypatch.setattr(tree, "restore", restore)
+    assert pipeline.run_job(cfg, s, s.load(1))["state"] == store.DONE
+    restore.assert_called_once()
+    assert not out.exists()
+    assert [j["state"] for j in s.jobs()] == [store.DONE, store.QUEUED]
+
+
+def test_worker_recovers_on_a_full_disk(full_disk):
+    cfg, s, out = full_disk
+    with closing(Context(cfg, s, None, cfg.state_dir / "recovery.log")) as ctx:
+        worker.recover(ctx)
+    assert not out.exists()
+    assert [j["state"] for j in s.jobs()] == [store.FAILED, store.QUEUED]
+
+
+@pytest.mark.parametrize("code,state_dir", [(errno.EIO, ""), (errno.ENOSPC, "/proc")])
+def test_outputs_are_kept_when_deleting_them_does_not_help(tmp_path, code, state_dir):
+    cfg = config.Config(out_base=tmp_path, state_dir=Path(state_dir or tmp_path))
+    out = cfg.out_dir("tokay", "user")
+    disk.mark_used(out, "tokay", "user", 1)
+    with pytest.raises(OSError):
+        disk.write_state(Mock(cfg=cfg), Mock(side_effect=OSError(code, "failed")))
+    assert out.exists()
 
 
 def test_admin_rm_out_requires_marker(tmp_path, monkeypatch):
