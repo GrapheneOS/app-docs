@@ -11,6 +11,7 @@ import errno
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -120,7 +121,15 @@ def delete_dir(ctx: Context, path: Path) -> None:
     _require_marker(path)
     trash = path.with_name(f".trash-{path.name}-{int(time.time())}")
     os.rename(path, trash)
-    ctx.run(["rm", "-rf", "--", trash], what=f"deleting {path}", quiet=True)
+    for cmd in _delete_commands(trash):
+        ctx.run(cmd, what=f"deleting {path}", quiet=True)
+
+
+def _delete_commands(trash: Path) -> list[list]:
+    """The marker goes last: purge_trash needs it to finish an interrupted deletion."""
+    return [["find", trash, "-mindepth", "1", "-maxdepth", "1", "!", "-name", MARKER,
+             "-exec", "rm", "-rf", "--", "{}", "+"],
+            ["rm", "-rf", "--", trash]]
 
 
 def purge_trash(cfg: Config) -> None:
@@ -133,7 +142,9 @@ def purge_trash(cfg: Config) -> None:
             continue
         name, _, timestamp = path.name.removeprefix(".trash-").rpartition("-")
         if timestamp.isdigit() and output_marker(path, original_name=name) is not None:
-            shutil.rmtree(path, ignore_errors=True)
+            for cmd in _delete_commands(path):
+                if subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode != 0:
+                    break  # keeps the marker for the next attempt
 
 
 def evict_one(ctx: Context, protect: Path | None) -> bool:
