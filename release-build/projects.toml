@@ -1,0 +1,13 @@
+# Release builds of each project, keyed by the name of the project's git
+# checkout directory.
+#
+# tasks:   Gradle tasks that both VMs run.
+# collect: globs, relative to the project, of the outputs to copy to out/.
+#          A matching directory is copied with everything in it.
+
+[Backup]
+tasks = [":app:android:assembleRelease", ":app:web:wasmJsBrowserDistribution"]
+collect = [
+    "app/android/build/outputs/apk/release/*.apk",
+    "app/web/build/dist/wasmJs/productionExecutable",
+]

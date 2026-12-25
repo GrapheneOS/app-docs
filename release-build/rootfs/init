@@ -1,0 +1,51 @@
+#!/usr/bin/python3 -I
+"""First process of a build VM: mount the job disk and run the init it carries.
+
+This file is part of the root file system image. Everything that changes with
+the release build tooling lives on the job disk instead, so that changing it
+needs no new image.
+
+The host passes the serial number of each disk in the kernel argument
+release_build_disks=<id>:<serial>,..., which the kernel gives to this process
+as an environment variable.
+"""
+
+import ctypes
+import os
+import sys
+
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC = 1, 2, 4, 8
+RB_AUTOBOOT = 0x01234567  # Firecracker stops the VM when the guest reboots.
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def mount(source, target, fstype, flags):
+    if libc.mount(source.encode(), target.encode(), fstype.encode(), flags, None) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, f"mount {target}: {os.strerror(errno)}")
+
+
+def disk(id):
+    disks = dict(entry.split(":") for entry in os.environ["release_build_disks"].split(","))
+    found = {}
+    for name in sorted(os.listdir("/sys/block")):
+        try:
+            with open(f"/sys/block/{name}/serial") as f:
+                found[name] = f.read().strip()
+        except OSError as e:
+            found[name] = e.strerror
+        if found[name] == disks[id]:
+            return f"/dev/{name}"
+    raise RuntimeError(f"no disk with serial {disks[id]}; disks: {found}")
+
+
+try:
+    mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
+    mount("sysfs", "/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC)
+    mount(disk("job"), "/job", "ext4", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC)
+    os.execv("/usr/bin/python3", ["python3", "-I", "/job/guest/init"])
+except BaseException as e:
+    print(f"init: {e}", file=sys.stderr, flush=True)
+    os.sync()
+    libc.reboot(RB_AUTOBOOT)
